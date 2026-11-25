@@ -7,7 +7,8 @@
 
 ## Non-Obvious Constraints
 - Keep `pioarduino` release `55.03.313` (Arduino Core `3.3.13`, `ESP-IDF 5.5.6`) — Waveshare's `ESP32_Display_Panel` requires Core `3.0.6+`, while official PlatformIO `espressif32` stays on `2.0.17` and `61.04.00` (Core `4.0.0`) is bleeding-edge.
-- Keep `NimBLE-Arduino` `v2.x` (`@^2.5.2`) and decouple BLE callbacks from blocking/heavy heap allocations so the target's `800×480` RGB LCD DMA never starves for internal DRAM or PSRAM bandwidth.
+- Keep `NimBLE-Arduino` `v2.x` (`@^2.5.2`) and decouple Core 0 NimBLE callbacks (`4096`-byte `host_task` stack) from `Serial` I/O, heavy heap allocations, and UI work via FreeRTOS queues (`xQueueOverwrite` / `xQueueSend`) so the target's `800×480` RGB LCD DMA never starves. Call `enableScanResponse(true)` before `setName()` so both the 128-bit service UUID and device name fit legacy ADV + scan response.
+- **Phone OS & Nav Protocol (decided Step 2):** **Android only**; single atomic packed little-endian `Nav Frame` (`14..74` bytes) under service `9f1c0001-6b3e-4d7a-9c21-8e5a7c000001` / char `9f1c0001-6b3e-4d7a-9c21-8e5a7c000002` (avoids Android `BluetoothGatt` single-in-flight write queueing issues).
 - This PC has no Bluetooth adapter; phone testing uses **nRF Connect**.
 
 ## Working Rules
@@ -17,6 +18,7 @@
 - After every verified milestone: update `docs/WORK_LOG.md`, make a clean `git` commit on `main`, and refresh `codebase-memory-mcp` (`index_repository` + `manage_adr`).
 
 ## Context Pointers
-- **`docs/WORK_LOG.md`** — Read at session start or before planning the next step for completed milestones, build metrics, and test outcomes (currently **Step 1 complete**, **Step 2 pending user go-ahead**).
-- **`docs/requirements.md`** — Read when scoping GATT characteristics, FR-1..FR-6, or target hardware constraints.
+- **`docs/WORK_LOG.md`** — Read at session start or before planning the next step for completed milestones, build metrics, and test outcomes (**Step 1 complete** `addab69`; **Step 2 built/flashed/serial-verified & committed** `7be6e85`, OTA Android nRF Connect write check still pending; **Step 3 next:** bidirectional Cluster Telemetry `0x180F`/`0x2A19` Battery Level + custom `9f1c0001-...000003` Fuel/Battery `Read | Notify` with simulated bench values).
+- **`docs/nav_ble_research.md`** — Read before Step 3 / Step 4 for Android BLE rules, planned `Cluster Telemetry` schema, OsmAnd AIDL + demo simulator strategy, and NimBLE `v2.5.2` constraints.
+- **`docs/requirements.md`** — Read when scoping GATT characteristics, FR-1..FR-6, or target hardware constraints (`Android only` locked).
 - **`codebase-memory-mcp` (`home-pratham-Documents-VISTEON_PRoject`)** — Run `manage_adr(mode="get")` and `index_status` for the persisted ADR and code graph.
