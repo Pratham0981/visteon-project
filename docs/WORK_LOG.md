@@ -47,3 +47,37 @@ Verify the ESP32-S3 bench board boots, initializes `NimBLE`, advertises cleanly 
   - Observed `NimBLE Started!`, `NimBle host synced.`, `[BLE] Advertising started as 'Cluster-BLE'`, `Address: 1c:db:d4:44:58:15 | Preferred MTU: 256`, and `[STATUS] uptime=5s | peers=0 | advertising=yes`.
 - **Over-the-Air Phone Verification:**
   - User connected and disconnected from phone while monitoring via `pio device monitor`; connect and disconnect events verified in terminal logs.
+
+---
+
+## Step 2 — Custom Navigation GATT Service & Packed Binary `Nav Frame` (2026-11-26)
+
+### Goal & Design Decisions
+- **Phone OS Locked to Android Only:** Updated [requirements.md](requirements.md) Open Item #2 to `Decided: Android only`.
+- **Navigation Architecture Research ([nav_ble_research.md](nav_ble_research.md)):**
+  - Confirmed Bluetooth SIG `Location and Navigation Service` (`0x1819`) lacks turn maneuver icons, next-turn distance, and street names (and uses the wrong GATT direction), requiring a custom 128-bit GATT service (`FR-5`).
+  - Selected **Option A: Single Atomic Packed Little-Endian Binary `Nav Frame`** (`14..74` bytes) rather than 4 separate characteristics, avoiding Android `BluetoothGatt` single-in-flight write queueing conflicts (`ERROR_GATT_WRITE_REQUEST_BUSY`) and torn UI frames.
+  - Decoupled all NimBLE Core 0 callbacks (`4096`-byte `host_task` stack) from `Serial` I/O, heavy heap allocation, and UI work using FreeRTOS queues (`1`-slot `xQueueOverwrite` mailbox for `NavState` and decode errors; `8`-slot queue for link events) to keep target `800×480` RGB LCD DMA safe.
+
+### Files Created & Updated
+- [requirements.md](requirements.md) — Locked Open Item #2 to `Decided: Android only`
+- [nav_ble_research.md](nav_ble_research.md) — Primary-source research on Android BLE GATT serialization, Android 13–15 restrictions, OsmAnd AIDL + built-in demo simulator strategy, and NimBLE `v2.5.2` internals
+- `include/ble_config.h` — Added custom 128-bit `kClusterServiceUuid` (`9f1c0001-6b3e-4d7a-9c21-8e5a7c000001`) and `kNavFrameCharUuid` (`9f1c0001-6b3e-4d7a-9c21-8e5a7c000002`)
+- `include/nav_protocol.h` & `src/nav_protocol.cpp` — POD `NavState`, `NavStatus`, `NavManeuver`, `DecodeError`, strict bounds-checked `decode()` (`14..74` bytes), `encodeIdleFrame()`, and string helpers
+- `include/ble_nav_service.h` & `src/ble_nav_service.cpp` — NimBLE GATT server hosting `Nav Frame` (`READ | WRITE | WRITE_NR`, max `74` bytes, `0x2901` `"Nav Frame"` descriptor, default 14-byte `IDLE` frame) with `enableScanResponse(true)` set prior to `setName()` so the 128-bit UUID and device name fit legacy 31-byte ADV + scan response packets
+- `src/main.cpp` — Core 1 `loop()` polling `ble_nav::pollLinkEvent()`, `pollNavUpdate()`, and `pollNavError()`, plus `[NAV]` and 5s `[STATUS]` serial logging
+
+### Build & Test Results
+- **Build (`bench_esp32s3`):** `SUCCESS` (zero compiler warnings in project sources)
+  - Image size: `574,205 bytes`
+  - RAM: `10.2%` (`33,464 / 327,680 bytes`)
+  - Flash: `16.9%` (`565,365 / 3,342,336 bytes`)
+- **Build (`target_esp32s3_lcd5`):** `SUCCESS`
+  - Image size: `574,285 bytes`
+  - RAM: `10.2%` (`33,464 / 327,680 bytes`)
+  - Flash: `8.6%` (`565,445 / 6,553,600 bytes`)
+- **Flash (`pio run -e bench_esp32s3 -t upload --upload-port /dev/ttyACM0`):** `SUCCESS`
+- **Serial Verification (`115200` baud on `/dev/ttyACM0`):**
+  - Observed `Instrument Cluster - BLE Step 2 Test`, `NimBLE Started!`, `NimBle host synced.`, `[BLE] Service UUID : 9f1c0001-6b3e-4d7a-9c21-8e5a7c000001`, `[BLE] Nav Frame    : 9f1c0001-6b3e-4d7a-9c21-8e5a7c000002 (14..74B, R/W/WNR)`, `[BLE] Advertising started as 'Cluster-BLE'`, `Address: 1c:db:d4:44:58:15 | Preferred MTU: 256`, and `[STATUS] uptime=5s | peers=0 | adv=yes | nav=IDLE (NONE, 0m, "") | rx_ok=0 rx_err=0`.
+- **Over-the-Air Phone Verification:**
+  - Pending user verification of `Nav Frame` reads/writes from Android **nRF Connect**.

@@ -1,36 +1,51 @@
 #include <Arduino.h>
 #include <NimBLEDevice.h>
+
 #include "ble_config.h"
+#include "ble_nav_service.h"
+#include "nav_protocol.h"
 
 namespace {
 
-NimBLEServer* g_server = nullptr;
 uint32_t g_lastHeartbeatMs = 0;
+nav_proto::NavState g_latestNav{};
 
-class ClusterServerCallbacks : public NimBLEServerCallbacks {
-    void onConnect(NimBLEServer* pServer, NimBLEConnInfo& connInfo) override {
-        Serial.printf("[BLE] Client connected: %s (handle=%u, itvl=%.2f ms, mtu=%u)\n",
-                      connInfo.getAddress().toString().c_str(),
-                      connInfo.getConnHandle(),
-                      connInfo.getConnInterval() * 1.25f,
-                      connInfo.getMTU());
+void logLinkEvent(const ble_nav::LinkEvent& evt) {
+    switch (evt.type) {
+        case ble_nav::LinkEventType::CONNECTED:
+            Serial.printf("[BLE] Client connected: %s (handle=%u, itvl=%.2f ms, mtu=%u)\n",
+                          evt.addr,
+                          evt.handle,
+                          evt.conn_interval * 1.25f,
+                          evt.mtu);
+            break;
+        case ble_nav::LinkEventType::DISCONNECTED:
+            Serial.printf("[BLE] Client disconnected: %s (reason=0x%02X). Restarting advertising...\n",
+                          evt.addr,
+                          evt.reason);
+            break;
+        case ble_nav::LinkEventType::MTU_UPDATED:
+            Serial.printf("[BLE] MTU updated: %u bytes (handle=%u)\n",
+                          evt.mtu,
+                          evt.handle);
+            break;
     }
+}
 
-    void onDisconnect(NimBLEServer* pServer, NimBLEConnInfo& connInfo, int reason) override {
-        Serial.printf("[BLE] Client disconnected: %s (reason=0x%02X). Restarting advertising...\n",
-                      connInfo.getAddress().toString().c_str(),
-                      reason);
-        NimBLEDevice::startAdvertising();
-    }
-
-    void onMTUChange(uint16_t MTU, NimBLEConnInfo& connInfo) override {
-        Serial.printf("[BLE] MTU updated: %u bytes (handle=%u)\n",
-                      MTU,
-                      connInfo.getConnHandle());
-    }
-};
-
-ClusterServerCallbacks g_serverCallbacks;
+void logNavFrame(const nav_proto::NavState& nav) {
+    const unsigned remWhole = nav.rem_dist_100m / 10U;
+    const unsigned remFrac = nav.rem_dist_100m % 10U;
+    Serial.printf("[NAV] seq=%u | status=%s | maneuver=%s | exit=%u | dist=%lu m | eta=%u min | rem=%u.%u km | street=\"%s\"\n",
+                  nav.seq,
+                  nav_proto::statusName(nav.status),
+                  nav_proto::maneuverName(nav.maneuver),
+                  nav.roundabout_exit,
+                  static_cast<unsigned long>(nav.dist_to_turn_m),
+                  nav.eta_min,
+                  remWhole,
+                  remFrac,
+                  nav.street);
+}
 
 } // namespace
 
@@ -44,45 +59,60 @@ void setup() {
 
     Serial.println();
     Serial.println("========================================");
-    Serial.println("Instrument Cluster - BLE Step 1 Test");
+    Serial.println("Instrument Cluster - BLE Step 2 Test");
     Serial.println("========================================");
 
-    if (!NimBLEDevice::init(ble_cfg::kDeviceName)) {
-        Serial.println("[BLE] ERROR: NimBLEDevice::init failed!");
+    if (!ble_nav::init()) {
+        Serial.println("[BLE] ERROR: Failed to initialize BLE Navigation service!");
         return;
     }
 
-    NimBLEDevice::setMTU(ble_cfg::kPreferredMtu);
-
-    g_server = NimBLEDevice::createServer();
-    g_server->setCallbacks(&g_serverCallbacks);
-
-    NimBLEAdvertising* pAdvertising = NimBLEDevice::getAdvertising();
-    pAdvertising->setName(ble_cfg::kDeviceName);
-    pAdvertising->enableScanResponse(true);
-
-    if (pAdvertising->start()) {
-        Serial.printf("[BLE] Advertising started as '%s'\n", ble_cfg::kDeviceName);
-        Serial.printf("[BLE] Address: %s | Preferred MTU: %u\n",
-                      NimBLEDevice::getAddress().toString().c_str(),
-                      ble_cfg::kPreferredMtu);
-    } else {
-        Serial.println("[BLE] ERROR: Failed to start advertising!");
-    }
+    Serial.printf("[BLE] Service UUID : %s\n", ble_cfg::kClusterServiceUuid);
+    Serial.printf("[BLE] Nav Frame    : %s (%u..%uB, R/W/WNR)\n",
+                  ble_cfg::kNavFrameCharUuid,
+                  static_cast<unsigned>(nav_proto::kHeaderSize),
+                  static_cast<unsigned>(nav_proto::kMaxFrameSize));
+    Serial.printf("[BLE] Advertising started as '%s'\n", ble_cfg::kDeviceName);
+    Serial.printf("[BLE] Address: %s | Preferred MTU: %u\n",
+                  NimBLEDevice::getAddress().toString().c_str(),
+                  ble_cfg::kPreferredMtu);
 
     g_lastHeartbeatMs = millis();
 }
 
 void loop() {
+    ble_nav::LinkEvent linkEvt{};
+    while (ble_nav::pollLinkEvent(linkEvt)) {
+        logLinkEvent(linkEvt);
+    }
+
+    nav_proto::NavState nav{};
+    if (ble_nav::pollNavUpdate(nav)) {
+        g_latestNav = nav;
+        logNavFrame(g_latestNav);
+    }
+
+    ble_nav::NavErrorEvent errEvt{};
+    if (ble_nav::pollNavError(errEvt)) {
+        Serial.printf("[NAV] ERROR: rejected write (len=%u, reason=%s)\n",
+                      errEvt.len,
+                      nav_proto::errorName(errEvt.error));
+    }
+
     const uint32_t now = millis();
     if (now - g_lastHeartbeatMs >= ble_cfg::kHeartbeatIntervalMs) {
         g_lastHeartbeatMs = now;
-        const size_t peers = g_server ? g_server->getConnectedCount() : 0;
-        const bool adv = NimBLEDevice::getAdvertising()->isAdvertising();
-        Serial.printf("[STATUS] uptime=%lus | peers=%u | advertising=%s\n",
+        Serial.printf("[STATUS] uptime=%lus | peers=%u | adv=%s | nav=%s (%s, %lum, \"%s\") | rx_ok=%lu rx_err=%lu\n",
                       static_cast<unsigned long>(now / 1000),
-                      static_cast<unsigned>(peers),
-                      adv ? "yes" : "no");
+                      ble_nav::connectedCount(),
+                      ble_nav::isAdvertising() ? "yes" : "no",
+                      nav_proto::statusName(g_latestNav.status),
+                      nav_proto::maneuverName(g_latestNav.maneuver),
+                      static_cast<unsigned long>(g_latestNav.dist_to_turn_m),
+                      g_latestNav.street,
+                      static_cast<unsigned long>(ble_nav::rxValidCount()),
+                      static_cast<unsigned long>(ble_nav::rxErrorCount()));
     }
-    delay(50);
+
+    delay(15);
 }

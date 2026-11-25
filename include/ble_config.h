@@ -3,7 +3,13 @@
 #include <cstdint>
 
 namespace ble_cfg {
+
 constexpr const char* kDeviceName = "Cluster-BLE";
 constexpr uint16_t kPreferredMtu = 256;
 constexpr uint32_t kHeartbeatIntervalMs = 5000;
+
+// Custom 128-bit Cluster Navigation & Telemetry Service (UUIDv4 base).
+constexpr const char* kClusterServiceUuid = "9f1c0001-6b3e-4d7a-9c21-8e5a7c000001";
+constexpr const char* kNavFrameCharUuid = "9f1c0001-6b3e-4d7a-9c21-8e5a7c000002";
+
 } // namespace ble_cfg

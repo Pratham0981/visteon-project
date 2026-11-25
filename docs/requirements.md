@@ -61,7 +61,7 @@ The brief asks the team to add features beyond the minimum, using their own crea
 |---|------|--------|
 | 1 | Hardware platform | Decided: Waveshare `ESP32-S3-Touch-LCD-5` `Rev 1.1` (`800×480`, `ESP32-S3-WROOM-1` `MCN16R8`: 16MB Flash, 8MB PSRAM; touch unused) |
 | 1a | 2 analog inputs for battery and fuel monitoring (FR-2) | Decided: External `7Semi ADS1115` 16-bit 4-Channel I2C ADC connected to onboard `SDA`/`SCL` |
-| 2 | Phone app OS (Android, iOS or both) | Undecided |
+| 2 | Phone app OS (Android, iOS or both) | Decided: Android only |
 | 3 | How the phone app gets turn-by-turn data (own navigation logic or a third-party maps source) | Not specified in the brief |
 | 4 | Project name | TBD |
 | 5 | Team members | TBD |
