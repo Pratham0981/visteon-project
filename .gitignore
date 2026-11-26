@@ -2,3 +2,12 @@
 .vscode/
 *.bin
 *.elf
+
+# Android companion app build artifacts & local SDK path
+android/.gradle/
+android/.idea/
+android/local.properties
+android/build/
+android/app/build/
+android/*.iml
+android/.cxx/

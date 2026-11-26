@@ -120,3 +120,31 @@ Verify the ESP32-S3 bench board boots, initializes `NimBLE`, advertises cleanly 
   - Verified by user via terminal + Android **nRF Connect** screenshot on `CLUSTER-BLE` (`1C:DB:D4:44:58:15`):
     - `Battery Service` (`0x180F`) / `Battery Level` (`0x2A19`): `Notifications enabled` (`0x2902`), `0x2904` Presentation Format present, displaying `100%`.
     - `Cluster Telemetry` (`9f1c0001-6b3e-4d7a-9c21-8e5a7c000003`): `Notifications enabled` (`0x2902`), `0x2901` User Description `"Cluster Telemetry"`, live payload `(0x) 00-32-64-94-11-64-04-00` (`12800 mV`, `100%` batt, `4500 mV`, `100%` fuel, `flags=0x04 [SIM]`).
+
+---
+
+## Step 4A — Android Companion App (Route Simulator + Live Telemetry UI) (2026-11-26)
+
+### Goal & Design Decisions
+- **Kotlin BLE Companion (`android/`):** Implemented an Android companion app (`com.visteon.cluster.companion`, `minSdk 26`, `compileSdk 34`, `targetSdk 34`, AGP `8.7.3`, Kotlin `2.0.21`, Gradle `8.11.1`) aligned with [nav_ble_research.md](nav_ble_research.md) §3–4.
+- **Serialized Single-In-Flight GATT Queue (`BleGattQueue`):** Enforces Android's one-pending-operation rule (`ReadCharacteristic`, `WriteCharacteristic` with `WRITE_TYPE_DEFAULT`, `WriteDescriptor` for `0x2902`), handles API 33+ stateless `writeCharacteristic`/`writeDescriptor` and `onCharacteristicRead`/`onCharacteristicChanged` alongside API `< 33` compatibility branches, coalesces queued `NAV_FRAME` writes (`tag`-matched ACK accounting), and includes a `4000 ms` watchdog timeout.
+- **Android 12–16 Permissions & Foreground Service (`ClusterBleService`):** Uses `FOREGROUND_SERVICE_CONNECTED_DEVICE` (`android:foregroundServiceType="connectedDevice"`), `BLUETOOTH_SCAN` (`neverForLocation`), `BLUETOOTH_CONNECT`, `POST_NOTIFICATIONS` (prompted without blocking BLE if declined), and `maxSdkVersion="30"` for legacy Bluetooth/Location permissions.
+- **Deterministic 6-Leg Route Simulator (`DemoRouteSimulator`):** Emits `1 Hz` `Nav Frame` updates (`STRAIGHT` → `RIGHT` → `ROUNDABOUT` exit 2 → `SHARP_LEFT` → `KEEP_RIGHT` → `ARRIVED`) with Start/Pause, Next Step, and Reset Idle controls plus custom `ManeuverView` canvas icons for all 17 maneuvers.
+
+### Files Created & Updated
+- `.gitignore`, `README.md`, `AGENTS.md`, `docs/WORK_LOG.md`
+- `android/settings.gradle.kts`, `android/build.gradle.kts`, `android/gradle.properties`, `android/gradlew*`, `android/gradle/wrapper/*`, `android/app/build.gradle.kts`, `android/app/proguard-rules.pro`, `android/app/src/main/AndroidManifest.xml`
+- `android/app/src/main/java/com/visteon/cluster/companion/protocol/` — `NavProtocol.kt`, `TelemetryProtocol.kt`
+- `android/app/src/main/java/com/visteon/cluster/companion/ble/` — `BleConstants.kt`, `BlePermissions.kt`, `BleGattQueue.kt`, `ClusterBleManager.kt`, `ClusterBleService.kt`
+- `android/app/src/main/java/com/visteon/cluster/companion/sim/` — `DemoRouteSimulator.kt`
+- `android/app/src/main/java/com/visteon/cluster/companion/ui/` & `MainActivity.kt` & `res/` — `ManeuverView.kt`, `MainActivity.kt`, `activity_main.xml`, `colors.xml`, `strings.xml`, `themes.xml`, `ic_cluster_link.xml`
+- `android/app/src/test/java/com/visteon/cluster/companion/` — `NavProtocolTest.kt`, `TelemetryProtocolTest.kt`, `DemoRouteSimulatorTest.kt`
+
+### Build, Unit Test & Live OTA Verification
+- **Gradle (`./gradlew testDebugUnitTest assembleDebug --no-daemon`):** `BUILD SUCCESSFUL`
+  - Unit tests: `9` passed, `0` failed, `0` skipped (`NavProtocolTest`: 5, `TelemetryProtocolTest`: 3, `DemoRouteSimulatorTest`: 1).
+  - Debug APK: `android/app/build/outputs/apk/debug/app-debug.apk` (`5.5M`).
+- **Live Phone + Bench ESP32-S3 Verification (`I2404`, Android 16 / API 36 via USB `adb` + `/dev/ttyACM0`):**
+  - Connected to `Cluster-BLE` (`1C:DB:D4:44:58:15`), negotiated `MTU = 256` (`253 B` ATT payload), and subscribed to `0x2902` notifications on both `Cluster Telemetry` and SIG `0x2A19`.
+  - Verified full 6-leg demo route transmission (`seq=33..48`, ESP32 `rx_ok=44 rx_err=0`, ending in `ARRIVED "Test Lab Destination"`), plus post-reset `Next Step` / `Reset Idle` (`seq=1..2`, `rx_ok=2 rx_err=0`).
+  - Verified 10-second live telemetry preset sweep (`preset full` `100%/100%` `12800mV/4500mV` `SIM` → `preset ok` `85%/72%` → `preset low` `18%/14%` `LOW_BATT|LOW_FUEL|SIM` → `preset crit` `5%/3%` `LOW_BATT|LOW_FUEL|SIM` → `preset ok` `85%/72%`), confirming live `LOW BATT` / `LOW FUEL` badges and matching `0x2A19` updates on the phone UI (`tx_ntf=10`, `RX: 6`).
