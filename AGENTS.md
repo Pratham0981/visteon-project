@@ -18,7 +18,7 @@
 - After every verified milestone: update `docs/WORK_LOG.md`, make a clean `git` commit on `main`, and refresh `codebase-memory-mcp` (`index_repository` + `manage_adr`).
 
 ## Context Pointers
-- **`docs/WORK_LOG.md`** — Read at session start or before planning the next step for completed milestones, build metrics, and test outcomes (**Step 1 complete** `addab69`; **Step 2 built/flashed/serial-verified & committed** `7be6e85`, OTA Android nRF Connect write check still pending; **Step 3 next:** bidirectional Cluster Telemetry `0x180F`/`0x2A19` Battery Level + custom `9f1c0001-...000003` Fuel/Battery `Read | Notify` with simulated bench values).
+- **`docs/WORK_LOG.md`** — Read at session start or before planning the next step for completed milestones, build metrics, and test outcomes (**Step 1 complete** `addab69`; **Step 2 complete & OTA verified** `7be6e85`; **Step 3 built/flashed/serial-verified**, OTA Android nRF Connect read/notify check pending; **Step 4 next:** Android companion app BLE client + route simulator / OsmAnd AIDL + telemetry UI, or target `ADS1115`/display integration).
 - **`docs/nav_ble_research.md`** — Read before Step 3 / Step 4 for Android BLE rules, planned `Cluster Telemetry` schema, OsmAnd AIDL + demo simulator strategy, and NimBLE `v2.5.2` constraints.
 - **`docs/requirements.md`** — Read when scoping GATT characteristics, FR-1..FR-6, or target hardware constraints (`Android only` locked).
 - **`codebase-memory-mcp` (`home-pratham-Documents-VISTEON_PRoject`)** — Run `manage_adr(mode="get")` and `index_status` for the persisted ADR and code graph.

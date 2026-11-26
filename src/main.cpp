@@ -1,14 +1,22 @@
 #include <Arduino.h>
 #include <NimBLEDevice.h>
+#include <cctype>
+#include <cstdlib>
+#include <cstring>
 
 #include "ble_config.h"
 #include "ble_nav_service.h"
 #include "nav_protocol.h"
+#include "telemetry_protocol.h"
 
 namespace {
 
+constexpr size_t kSerialCmdBufSize = 64;
+
 uint32_t g_lastHeartbeatMs = 0;
 nav_proto::NavState g_latestNav{};
+char g_cmdBuf[kSerialCmdBufSize]{};
+size_t g_cmdLen = 0;
 
 void logLinkEvent(const ble_nav::LinkEvent& evt) {
     switch (evt.type) {
@@ -32,6 +40,24 @@ void logLinkEvent(const ble_nav::LinkEvent& evt) {
     }
 }
 
+void logSubscribeEvent(const ble_nav::SubscribeEvent& evt) {
+    const char* targetName = (evt.target == ble_nav::TelemetryCharId::BATTERY_LEVEL)
+                                 ? "Battery Level (0x2A19)"
+                                 : "Cluster Telemetry";
+    const char* mode = "OFF";
+    if (evt.sub_value == 1) {
+        mode = "NOTIFY";
+    } else if (evt.sub_value == 2) {
+        mode = "INDICATE";
+    } else if (evt.sub_value == 3) {
+        mode = "NOTIFY+INDICATE";
+    }
+    Serial.printf("[BLE] Subscribed: %s -> %s (handle=%u)\n",
+                  targetName,
+                  mode,
+                  evt.handle);
+}
+
 void logNavFrame(const nav_proto::NavState& nav) {
     const unsigned remWhole = nav.rem_dist_100m / 10U;
     const unsigned remFrac = nav.rem_dist_100m % 10U;
@@ -47,6 +73,253 @@ void logNavFrame(const nav_proto::NavState& nav) {
                   nav.street);
 }
 
+void logTelemetry(const char* prefix,
+                  const telemetry_proto::TelemetryState& tel,
+                  const ble_nav::TelemetryNotifyStatus* ntfStatus = nullptr) {
+    char flagStr[32]{};
+    telemetry_proto::formatFlags(tel.flags, flagStr, sizeof(flagStr));
+
+    if (ntfStatus == nullptr) {
+        Serial.printf("[TEL] %s: batt=%u%% (%u mV) | fuel=%u%% (%u mV) | flags=0x%02X [%s]\n",
+                      prefix,
+                      tel.batt_pct,
+                      tel.batt_mv,
+                      tel.fuel_pct,
+                      tel.fuel_mv,
+                      tel.flags,
+                      flagStr);
+        return;
+    }
+
+    const char* ntfNote = "no-change";
+    if (ntfStatus->notified_telemetry || ntfStatus->notified_battery) {
+        ntfNote = ntfStatus->notified_battery ? "notify(tel+batt)" : "notify(tel)";
+    } else if (ntfStatus->deferred) {
+        ntfNote = "queued(<=1Hz)";
+    } else if (ntfStatus->value_changed) {
+        ntfNote = "stored(no-peer)";
+    }
+
+    Serial.printf("[TEL] %s: batt=%u%% (%u mV) | fuel=%u%% (%u mV) | flags=0x%02X [%s] -> %s\n",
+                  prefix,
+                  tel.batt_pct,
+                  tel.batt_mv,
+                  tel.fuel_pct,
+                  tel.fuel_mv,
+                  tel.flags,
+                  flagStr,
+                  ntfNote);
+}
+
+void printStatusSnapshot() {
+    const uint32_t now = millis();
+    const telemetry_proto::TelemetryState& tel = ble_nav::currentTelemetry();
+    Serial.printf("[STATUS] uptime=%lus | peers=%u | adv=%s | nav=%s (%s, %lum, \"%s\") | batt=%u%% (%umV) fuel=%u%% (%umV) flags=0x%02X | rx_ok=%lu rx_err=%lu tx_ntf=%lu\n",
+                  static_cast<unsigned long>(now / 1000),
+                  ble_nav::connectedCount(),
+                  ble_nav::isAdvertising() ? "yes" : "no",
+                  nav_proto::statusName(g_latestNav.status),
+                  nav_proto::maneuverName(g_latestNav.maneuver),
+                  static_cast<unsigned long>(g_latestNav.dist_to_turn_m),
+                  g_latestNav.street,
+                  tel.batt_pct,
+                  tel.batt_mv,
+                  tel.fuel_pct,
+                  tel.fuel_mv,
+                  tel.flags,
+                  static_cast<unsigned long>(ble_nav::rxValidCount()),
+                  static_cast<unsigned long>(ble_nav::rxErrorCount()),
+                  static_cast<unsigned long>(ble_nav::txNotifyCount()));
+}
+
+void printHelp() {
+    Serial.println("[CMD] Telemetry Serial Commands:");
+    Serial.println("  batt <0..100>          - Set battery % (maps 11000..12800 mV)");
+    Serial.println("  fuel <0..100>          - Set fuel % (maps 500..4500 mV)");
+    Serial.println("  set <batt%> <fuel%>    - Set both battery % and fuel %");
+    Serial.println("  bmv <0..65535>         - Set battery mV directly");
+    Serial.println("  fmv <0..65535>         - Set fuel mV directly");
+    Serial.println("  preset <full|ok|low|crit> - Apply quick test preset");
+    Serial.println("  status                 - Print full BLE/Nav/Telemetry snapshot");
+    Serial.println("  help                   - Show this command list");
+}
+
+bool parseUint32Strict(const char* token, uint32_t maxVal, uint32_t& out) {
+    if (token == nullptr || *token == '\0') {
+        return false;
+    }
+    for (const char* p = token; *p != '\0'; ++p) {
+        if (!std::isdigit(static_cast<unsigned char>(*p))) {
+            return false;
+        }
+    }
+    char* endPtr = nullptr;
+    const unsigned long val = std::strtoul(token, &endPtr, 10);
+    if (endPtr == token || *endPtr != '\0' || val > maxVal) {
+        return false;
+    }
+    out = static_cast<uint32_t>(val);
+    return true;
+}
+
+void applyTelemetryUpdate(const telemetry_proto::TelemetryState& next) {
+    const ble_nav::TelemetryNotifyStatus status = ble_nav::updateTelemetry(next, millis());
+    logTelemetry("Update", ble_nav::currentTelemetry(), &status);
+}
+
+bool applyPreset(const char* name, telemetry_proto::TelemetryState& next) {
+    if (std::strcmp(name, "full") == 0) {
+        telemetry_proto::setBatteryPercent(next, 100);
+        telemetry_proto::setFuelPercent(next, 100);
+        return true;
+    }
+    if (std::strcmp(name, "ok") == 0) {
+        telemetry_proto::setBatteryPercent(next, 85);
+        telemetry_proto::setFuelPercent(next, 72);
+        return true;
+    }
+    if (std::strcmp(name, "low") == 0) {
+        telemetry_proto::setBatteryPercent(next, 18);
+        telemetry_proto::setFuelPercent(next, 14);
+        return true;
+    }
+    if (std::strcmp(name, "crit") == 0) {
+        telemetry_proto::setBatteryPercent(next, 5);
+        telemetry_proto::setFuelPercent(next, 3);
+        return true;
+    }
+    return false;
+}
+
+void handleSerialCommand(char* line) {
+    char* savePtr = nullptr;
+    const char* cmd = strtok_r(line, " \t", &savePtr);
+    if (cmd == nullptr) {
+        return;
+    }
+
+    for (char* p = const_cast<char*>(cmd); *p != '\0'; ++p) {
+        *p = static_cast<char>(std::tolower(static_cast<unsigned char>(*p)));
+    }
+
+    if (std::strcmp(cmd, "help") == 0 || std::strcmp(cmd, "?") == 0) {
+        printHelp();
+        return;
+    }
+
+    if (std::strcmp(cmd, "status") == 0 || std::strcmp(cmd, "s") == 0) {
+        printStatusSnapshot();
+        return;
+    }
+
+    telemetry_proto::TelemetryState next = ble_nav::currentTelemetry();
+    const char* arg1 = strtok_r(nullptr, " \t", &savePtr);
+    const char* arg2 = strtok_r(nullptr, " \t", &savePtr);
+
+    if (std::strcmp(cmd, "batt") == 0 || std::strcmp(cmd, "b") == 0) {
+        uint32_t pct = 0;
+        if (!parseUint32Strict(arg1, 100, pct)) {
+            Serial.println("[CMD] Usage: batt <0..100>");
+            return;
+        }
+        telemetry_proto::setBatteryPercent(next, static_cast<uint16_t>(pct));
+        applyTelemetryUpdate(next);
+        return;
+    }
+
+    if (std::strcmp(cmd, "fuel") == 0 || std::strcmp(cmd, "f") == 0) {
+        uint32_t pct = 0;
+        if (!parseUint32Strict(arg1, 100, pct)) {
+            Serial.println("[CMD] Usage: fuel <0..100>");
+            return;
+        }
+        telemetry_proto::setFuelPercent(next, static_cast<uint16_t>(pct));
+        applyTelemetryUpdate(next);
+        return;
+    }
+
+    if (std::strcmp(cmd, "set") == 0) {
+        uint32_t battPct = 0;
+        uint32_t fuelPct = 0;
+        if (!parseUint32Strict(arg1, 100, battPct) || !parseUint32Strict(arg2, 100, fuelPct)) {
+            Serial.println("[CMD] Usage: set <batt_pct 0..100> <fuel_pct 0..100>");
+            return;
+        }
+        telemetry_proto::setBatteryPercent(next, static_cast<uint16_t>(battPct));
+        telemetry_proto::setFuelPercent(next, static_cast<uint16_t>(fuelPct));
+        applyTelemetryUpdate(next);
+        return;
+    }
+
+    if (std::strcmp(cmd, "bmv") == 0) {
+        uint32_t mv = 0;
+        if (!parseUint32Strict(arg1, 65535, mv)) {
+            Serial.println("[CMD] Usage: bmv <0..65535>");
+            return;
+        }
+        telemetry_proto::setBatteryMillivolts(next, static_cast<uint16_t>(mv));
+        applyTelemetryUpdate(next);
+        return;
+    }
+
+    if (std::strcmp(cmd, "fmv") == 0) {
+        uint32_t mv = 0;
+        if (!parseUint32Strict(arg1, 65535, mv)) {
+            Serial.println("[CMD] Usage: fmv <0..65535>");
+            return;
+        }
+        telemetry_proto::setFuelMillivolts(next, static_cast<uint16_t>(mv));
+        applyTelemetryUpdate(next);
+        return;
+    }
+
+    if (std::strcmp(cmd, "preset") == 0 || std::strcmp(cmd, "p") == 0) {
+        if (arg1 == nullptr) {
+            Serial.println("[CMD] Usage: preset <full|ok|low|crit>");
+            return;
+        }
+        for (char* p = const_cast<char*>(arg1); *p != '\0'; ++p) {
+            *p = static_cast<char>(std::tolower(static_cast<unsigned char>(*p)));
+        }
+        if (!applyPreset(arg1, next)) {
+            Serial.println("[CMD] Unknown preset. Use: full, ok, low, crit");
+            return;
+        }
+        applyTelemetryUpdate(next);
+        return;
+    }
+
+    Serial.printf("[CMD] Unknown command '%s'. Type 'help' for options.\n", cmd);
+}
+
+void pollSerialCommands() {
+    while (Serial.available() > 0) {
+        const int raw = Serial.read();
+        if (raw < 0) {
+            break;
+        }
+        const char c = static_cast<char>(raw);
+        if (c == '\r' || c == '\n') {
+            if (g_cmdLen > 0) {
+                g_cmdBuf[g_cmdLen] = '\0';
+                Serial.printf("[CMD] > %s\n", g_cmdBuf);
+                handleSerialCommand(g_cmdBuf);
+                g_cmdLen = 0;
+            }
+            continue;
+        }
+        if (c == '\b' || c == 0x7F) {
+            if (g_cmdLen > 0) {
+                --g_cmdLen;
+            }
+            continue;
+        }
+        if (g_cmdLen < (kSerialCmdBufSize - 1)) {
+            g_cmdBuf[g_cmdLen++] = c;
+        }
+    }
+}
+
 } // namespace
 
 void setup() {
@@ -59,11 +332,15 @@ void setup() {
 
     Serial.println();
     Serial.println("========================================");
-    Serial.println("Instrument Cluster - BLE Step 2 Test");
+    Serial.println("Instrument Cluster - BLE Step 3 Test");
     Serial.println("========================================");
 
-    if (!ble_nav::init()) {
-        Serial.println("[BLE] ERROR: Failed to initialize BLE Navigation service!");
+    telemetry_proto::TelemetryState initialTel{};
+    telemetry_proto::setBatteryPercent(initialTel, 85);
+    telemetry_proto::setFuelPercent(initialTel, 72);
+
+    if (!ble_nav::init(initialTel)) {
+        Serial.println("[BLE] ERROR: Failed to initialize BLE Navigation & Telemetry service!");
         return;
     }
 
@@ -72,10 +349,18 @@ void setup() {
                   ble_cfg::kNavFrameCharUuid,
                   static_cast<unsigned>(nav_proto::kHeaderSize),
                   static_cast<unsigned>(nav_proto::kMaxFrameSize));
+    Serial.printf("[BLE] Telemetry    : %s (%uB, R/N)\n",
+                  ble_cfg::kTelemetryCharUuid,
+                  static_cast<unsigned>(telemetry_proto::kFrameSize));
+    Serial.printf("[BLE] Battery Svc  : 0x%04X / 0x%04X (1B, R/N)\n",
+                  ble_cfg::kBatteryServiceUuid16,
+                  ble_cfg::kBatteryLevelCharUuid16);
     Serial.printf("[BLE] Advertising started as '%s'\n", ble_cfg::kDeviceName);
     Serial.printf("[BLE] Address: %s | Preferred MTU: %u\n",
                   NimBLEDevice::getAddress().toString().c_str(),
                   ble_cfg::kPreferredMtu);
+    logTelemetry("Initial", ble_nav::currentTelemetry());
+    Serial.println("[CMD] Ready. Type 'help' for serial telemetry triggers (e.g. 'batt 45', 'fuel 12', 'preset low').");
 
     g_lastHeartbeatMs = millis();
 }
@@ -84,6 +369,11 @@ void loop() {
     ble_nav::LinkEvent linkEvt{};
     while (ble_nav::pollLinkEvent(linkEvt)) {
         logLinkEvent(linkEvt);
+    }
+
+    ble_nav::SubscribeEvent subEvt{};
+    while (ble_nav::pollSubscribeEvent(subEvt)) {
+        logSubscribeEvent(subEvt);
     }
 
     nav_proto::NavState nav{};
@@ -99,19 +389,17 @@ void loop() {
                       nav_proto::errorName(errEvt.error));
     }
 
+    pollSerialCommands();
+
     const uint32_t now = millis();
+    const ble_nav::TelemetryNotifyStatus flushStatus = ble_nav::tickTelemetry(now);
+    if (flushStatus.notified_telemetry || flushStatus.notified_battery) {
+        logTelemetry("Flushed", ble_nav::currentTelemetry(), &flushStatus);
+    }
+
     if (now - g_lastHeartbeatMs >= ble_cfg::kHeartbeatIntervalMs) {
         g_lastHeartbeatMs = now;
-        Serial.printf("[STATUS] uptime=%lus | peers=%u | adv=%s | nav=%s (%s, %lum, \"%s\") | rx_ok=%lu rx_err=%lu\n",
-                      static_cast<unsigned long>(now / 1000),
-                      ble_nav::connectedCount(),
-                      ble_nav::isAdvertising() ? "yes" : "no",
-                      nav_proto::statusName(g_latestNav.status),
-                      nav_proto::maneuverName(g_latestNav.maneuver),
-                      static_cast<unsigned long>(g_latestNav.dist_to_turn_m),
-                      g_latestNav.street,
-                      static_cast<unsigned long>(ble_nav::rxValidCount()),
-                      static_cast<unsigned long>(ble_nav::rxErrorCount()));
+        printStatusSnapshot();
     }
 
     delay(15);

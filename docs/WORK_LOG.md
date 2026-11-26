@@ -80,4 +80,41 @@ Verify the ESP32-S3 bench board boots, initializes `NimBLE`, advertises cleanly 
 - **Serial Verification (`115200` baud on `/dev/ttyACM0`):**
   - Observed `Instrument Cluster - BLE Step 2 Test`, `NimBLE Started!`, `NimBle host synced.`, `[BLE] Service UUID : 9f1c0001-6b3e-4d7a-9c21-8e5a7c000001`, `[BLE] Nav Frame    : 9f1c0001-6b3e-4d7a-9c21-8e5a7c000002 (14..74B, R/W/WNR)`, `[BLE] Advertising started as 'Cluster-BLE'`, `Address: 1c:db:d4:44:58:15 | Preferred MTU: 256`, and `[STATUS] uptime=5s | peers=0 | adv=yes | nav=IDLE (NONE, 0m, "") | rx_ok=0 rx_err=0`.
 - **Over-the-Air Phone Verification:**
-  - Pending user verification of `Nav Frame` reads/writes from Android **nRF Connect**.
+  - Verified by user from Android **nRF Connect** (`Nav Frame` read/write confirmed).
+
+---
+
+## Step 3 — Bidirectional Cluster Telemetry (`0x180F`/`0x2A19` + Custom `Cluster Telemetry`) (2026-11-26)
+
+### Goal & Design Decisions
+- **Standard + Custom Telemetry Split ([nav_ble_research.md](nav_ble_research.md) §1.2, §4.2):**
+  - Added standard Bluetooth SIG **Battery Service** (`0x180F`) / **Battery Level** (`0x2A19`, `READ | NOTIFY`, `1` byte `uint8` `0–100%`, `0x2904` Presentation Format `FORMAT_UINT8` + unit `0x27AD` percentage, auto `0x2902` CCCD).
+  - Added custom **Cluster Telemetry** characteristic (`9f1c0001-6b3e-4d7a-9c21-8e5a7c000003`, `READ | NOTIFY`, `8` bytes packed LE, `0x2901` `"Cluster Telemetry"`, auto `0x2902` CCCD) inside `kClusterServiceUuid`:
+    - `batt_mv` (`uint16` LE), `batt_pct` (`uint8`), `fuel_mv` (`uint16` LE), `fuel_pct` (`uint8`), `flags` (`uint8`: `0x01=LOW_BATT` `<=20%`, `0x02=LOW_FUEL` `<=15%`, `0x04=SIM`), `rsv` (`uint8` `0`).
+  - Added `0x180F` alongside `kClusterServiceUuid` in legacy ADV (25/31 bytes) while keeping `"Cluster-BLE"` in scan response.
+- **Rate-Limited Notifications & Serial-Triggered Bench Input:**
+  - `ble_nav::updateTelemetry()` + `ble_nav::tickTelemetry()` immediately update GATT attributes on every change (so `READ` is always current) and rate-limit `NOTIFY` to `<= 1 Hz` (`1000 ms`) when peers are connected (`0x2A19` only notifies when `batt_pct` changes).
+  - Core 0 `onSubscribe` callbacks push `SubscribeEvent` onto an 8-slot FreeRTOS queue for safe Core 1 serial logging.
+  - Added non-blocking serial commands in `src/main.cpp` (`batt <0..100>`, `fuel <0..100>`, `set <batt%> <fuel%>`, `bmv <mV>`, `fmv <mV>`, `preset <full|ok|low|crit>`, `status`, `help`).
+
+### Files Created & Updated
+- `include/ble_config.h` — Added `kTelemetryCharUuid`, `kBatteryServiceUuid16` (`0x180F`), `kBatteryLevelCharUuid16` (`0x2A19`), and `kTelemetryMinNotifyIntervalMs` (`1000`).
+- `include/telemetry_protocol.h` & `src/telemetry_protocol.cpp` — POD `TelemetryState`, scaling helpers (`11000..12800 mV` battery, `500..4500 mV` fuel), warning flags, `encode()`, and `formatFlags()`.
+- `include/ble_nav_service.h` & `src/ble_nav_service.cpp` — Registered `Cluster Telemetry` + `0x180F`/`0x2A19`, `onSubscribe` queue reporting, `updateTelemetry()`, `tickTelemetry()`, and `txNotifyCount()`.
+- `src/main.cpp` — Added serial command parser, subscribe/telemetry logging, and updated `[STATUS]` heartbeat with `batt`, `fuel`, `flags`, and `tx_ntf`.
+
+### Build & Test Results
+- **Build (`bench_esp32s3`):** `SUCCESS` (zero compiler warnings)
+  - Image size: `580,337 bytes`
+  - RAM: `10.3%` (`33,592 / 327,680 bytes`)
+  - Flash: `17.1%` (`571,049 / 3,342,336 bytes`)
+- **Build (`target_esp32s3_lcd5`):** `SUCCESS`
+  - Image size: `580,417 bytes`
+  - RAM: `10.3%` (`33,592 / 327,680 bytes`)
+  - Flash: `8.7%` (`571,129 / 6,553,600 bytes`)
+- **Flash (`pio run -e bench_esp32s3 -t upload --upload-port /dev/ttyACM0`):** `SUCCESS`
+- **Serial Verification (`115200` baud on `/dev/ttyACM0`):**
+  - Observed `Instrument Cluster - BLE Step 3 Test`, `NimBLE Started!`, `NimBle host synced.`, `[BLE] Telemetry    : 9f1c0001-6b3e-4d7a-9c21-8e5a7c000003 (8B, R/N)`, `[BLE] Battery Svc  : 0x180F / 0x2A19 (1B, R/N)`, `[TEL] Initial: batt=85% (12530 mV) | fuel=72% (3380 mV) | flags=0x04 [SIM]`.
+  - Tested serial triggers `help`, `batt 45`, `fuel 12` (`flags=0x06 [LOW_FUEL|SIM]`), `preset low` (`18%/14%`, `flags=0x07 [LOW_BATT|LOW_FUEL|SIM]`), `bmv 11540` (`30%`), `fmv 4100` (`90%`), invalid-input rejections (`batt 150`, `foo`), `set 85 72`, and `status`.
+- **Over-the-Air Phone Verification:**
+  - Pending user verification of `0x180F`/`0x2A19` and `Cluster Telemetry` (`9f1c...0003`) reads and `Notify` subscriptions from Android **nRF Connect**.
