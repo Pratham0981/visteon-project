@@ -117,4 +117,6 @@ Verify the ESP32-S3 bench board boots, initializes `NimBLE`, advertises cleanly 
   - Observed `Instrument Cluster - BLE Step 3 Test`, `NimBLE Started!`, `NimBle host synced.`, `[BLE] Telemetry    : 9f1c0001-6b3e-4d7a-9c21-8e5a7c000003 (8B, R/N)`, `[BLE] Battery Svc  : 0x180F / 0x2A19 (1B, R/N)`, `[TEL] Initial: batt=85% (12530 mV) | fuel=72% (3380 mV) | flags=0x04 [SIM]`.
   - Tested serial triggers `help`, `batt 45`, `fuel 12` (`flags=0x06 [LOW_FUEL|SIM]`), `preset low` (`18%/14%`, `flags=0x07 [LOW_BATT|LOW_FUEL|SIM]`), `bmv 11540` (`30%`), `fmv 4100` (`90%`), invalid-input rejections (`batt 150`, `foo`), `set 85 72`, and `status`.
 - **Over-the-Air Phone Verification:**
-  - Pending user verification of `0x180F`/`0x2A19` and `Cluster Telemetry` (`9f1c...0003`) reads and `Notify` subscriptions from Android **nRF Connect**.
+  - Verified by user via terminal + Android **nRF Connect** screenshot on `CLUSTER-BLE` (`1C:DB:D4:44:58:15`):
+    - `Battery Service` (`0x180F`) / `Battery Level` (`0x2A19`): `Notifications enabled` (`0x2902`), `0x2904` Presentation Format present, displaying `100%`.
+    - `Cluster Telemetry` (`9f1c0001-6b3e-4d7a-9c21-8e5a7c000003`): `Notifications enabled` (`0x2902`), `0x2901` User Description `"Cluster Telemetry"`, live payload `(0x) 00-32-64-94-11-64-04-00` (`12800 mV`, `100%` batt, `4500 mV`, `100%` fuel, `flags=0x04 [SIM]`).
