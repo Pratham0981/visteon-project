@@ -44,8 +44,8 @@ class NavSourceCoordinator(
     private var osmAndStatus = OsmAndLinkStatus.DISCONNECTED
     private var osmAndPackage: String? = null
     private var osmAndMessage = "OsmAnd not connected."
-    private var wasOsmAndRouteActive = false
-    private var prevOsmAndLeftDistM = 0
+    private var wasOsmAndNavigating = false
+    private var prevOsmAndApproachDistM = 0
     private var latestOsmAndFrame = idleFrame(seq = 0)
 
     fun snapshot(): NavUiSnapshot {
@@ -80,7 +80,12 @@ class NavSourceCoordinator(
             val target = if (osmAndStatus == OsmAndLinkStatus.NAVIGATING) {
                 latestOsmAndFrame
             } else {
-                idleFrame(seq = 0)
+                val hadNonIdleFrame = latestOsmAndFrame.status != NavStatus.IDLE
+                clearOsmAndRouteState()
+                if (osmAndStatus == OsmAndLinkStatus.CONNECTED_IDLE && hadNonIdleFrame) {
+                    osmAndMessage = connectedIdleMessage()
+                }
+                latestOsmAndFrame
             }
             return emitIfChanged(target)
         }
@@ -92,7 +97,7 @@ class NavSourceCoordinator(
     fun startOrResumeDemo(): NavFrame? {
         if (sourceMode != NavSourceMode.DEMO) return null
         val snap = simulator.startOrResume()
-        return emit(snap.frame)
+        return emitIfChanged(snap.frame)
     }
 
     fun pauseDemo(): NavFrame? {
@@ -110,7 +115,7 @@ class NavSourceCoordinator(
     fun resetDemoToIdle(): NavFrame? {
         if (sourceMode != NavSourceMode.DEMO) return null
         val snap = simulator.resetToIdle()
-        return emit(snap.frame)
+        return emitIfChanged(snap.frame)
     }
 
     fun tickDemo(): NavFrame? {
@@ -128,9 +133,7 @@ class NavSourceCoordinator(
         osmAndPackage = packageName
         osmAndMessage = statusMessage
         if (status != OsmAndLinkStatus.CONNECTED_IDLE && status != OsmAndLinkStatus.NAVIGATING) {
-            wasOsmAndRouteActive = false
-            prevOsmAndLeftDistM = 0
-            latestOsmAndFrame = idleFrame(seq = 0)
+            clearOsmAndRouteState()
             if (sourceMode == NavSourceMode.OSMAND) {
                 return emitIfChanged(latestOsmAndFrame)
             }
@@ -140,18 +143,19 @@ class NavSourceCoordinator(
 
     fun resetOsmAndToIdle(): NavFrame? {
         if (sourceMode != NavSourceMode.OSMAND) return null
-        wasOsmAndRouteActive = false
-        prevOsmAndLeftDistM = 0
-        latestOsmAndFrame = idleFrame(seq = 0)
+        clearOsmAndRouteState()
         if (osmAndStatus == OsmAndLinkStatus.NAVIGATING) {
             osmAndStatus = OsmAndLinkStatus.CONNECTED_IDLE
+        }
+        if (osmAndStatus == OsmAndLinkStatus.CONNECTED_IDLE) {
+            osmAndMessage = connectedIdleMessage()
         }
         return emitIfChanged(latestOsmAndFrame)
     }
 
     fun onOsmAndSample(sample: OsmAndNavSample): NavFrame? {
         val mapped = if (!sample.routeActive &&
-            !wasOsmAndRouteActive &&
+            !wasOsmAndNavigating &&
             latestOsmAndFrame.status == NavStatus.ARRIVED
         ) {
             // Keep ARRIVED displayed across subsequent idle polls until a new route starts or reset is pressed.
@@ -160,12 +164,17 @@ class NavSourceCoordinator(
             OsmAndTurnMapper.toNavFrame(
                 sample = sample,
                 seq = seq,
-                wasRouteActive = wasOsmAndRouteActive,
-                prevLeftDistanceM = prevOsmAndLeftDistM
+                wasNavigating = wasOsmAndNavigating,
+                prevApproachDistanceM = prevOsmAndApproachDistM
             )
         }
-        wasOsmAndRouteActive = sample.routeActive
-        prevOsmAndLeftDistM = if (sample.routeActive) sample.leftDistanceM else 0
+        val isNavigating = sample.routeActive && mapped.status == NavStatus.NAVIGATING
+        wasOsmAndNavigating = isNavigating
+        prevOsmAndApproachDistM = if (isNavigating) {
+            OsmAndTurnMapper.approachDistanceM(sample)
+        } else {
+            0
+        }
         latestOsmAndFrame = mapped
         osmAndStatus = if (sample.routeActive) {
             OsmAndLinkStatus.NAVIGATING
@@ -176,13 +185,23 @@ class NavSourceCoordinator(
             NavStatus.NAVIGATING -> "Live route active (${osmAndPackage ?: "OsmAnd"})"
             NavStatus.REROUTING -> "Rerouting (${osmAndPackage ?: "OsmAnd"})"
             NavStatus.ARRIVED -> "Arrived at destination"
-            NavStatus.IDLE -> "Connected to ${osmAndPackage ?: "OsmAnd"} • Start a route in OsmAnd"
+            NavStatus.IDLE -> connectedIdleMessage()
         }
 
         if (sourceMode != NavSourceMode.OSMAND) {
             return null
         }
         return emitIfChanged(mapped)
+    }
+
+    private fun clearOsmAndRouteState() {
+        wasOsmAndNavigating = false
+        prevOsmAndApproachDistM = 0
+        latestOsmAndFrame = idleFrame(seq = 0)
+    }
+
+    private fun connectedIdleMessage(): String {
+        return "Connected to ${osmAndPackage ?: "OsmAnd"} • Start a route in OsmAnd"
     }
 
     private fun emitIfChanged(candidate: NavFrame): NavFrame? {

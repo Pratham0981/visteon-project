@@ -164,4 +164,156 @@ class NavSourceCoordinatorTest {
         assertEquals(NavStatus.IDLE, reset!!.status)
         assertEquals(NavManeuver.NONE, reset.maneuver)
     }
+
+    @Test
+    fun `emits final ARRIVE at zero leftDistanceM and transitions to ARRIVED when route ends`() {
+        val coord = NavSourceCoordinator()
+        coord.selectSource(NavSourceMode.OSMAND)
+
+        val finalApproach = coord.onOsmAndSample(
+            OsmAndNavSample(
+                routeActive = true,
+                directionDistanceM = 12,
+                directionTurnType = -1,
+                nextTurnTypeCode = null,
+                currentTurnName = "Visteon Gate",
+                leftTimeSec = 0,
+                leftDistanceM = 0
+            )
+        )
+        assertNotNull(finalApproach)
+        assertEquals(NavStatus.NAVIGATING, finalApproach!!.status)
+        assertEquals(NavManeuver.ARRIVE, finalApproach.maneuver)
+        assertEquals(12L, finalApproach.distToTurnM)
+
+        val arrived = coord.onOsmAndSample(OsmAndNavSample(routeActive = false))
+        assertNotNull(arrived)
+        assertEquals(NavStatus.ARRIVED, arrived!!.status)
+        assertEquals(NavManeuver.ARRIVE, arrived.maneuver)
+    }
+
+    @Test
+    fun `transitions to IDLE rather than ARRIVED when route cancels during REROUTING or far turn`() {
+        val coord = NavSourceCoordinator()
+        coord.selectSource(NavSourceMode.OSMAND)
+
+        val rerouting = coord.onOsmAndSample(
+            OsmAndNavSample(
+                routeActive = true,
+                directionDistanceM = 30,
+                directionTurnType = 12,
+                nextTurnTypeCode = "OFFR",
+                currentTurnName = "Side Rd",
+                leftTimeSec = 30,
+                leftDistanceM = 40
+            )
+        )
+        assertNotNull(rerouting)
+        assertEquals(NavStatus.REROUTING, rerouting!!.status)
+
+        val cancelledRerouting = coord.onOsmAndSample(OsmAndNavSample(routeActive = false))
+        assertNotNull(cancelledRerouting)
+        assertEquals(NavStatus.IDLE, cancelledRerouting!!.status)
+        assertEquals(NavManeuver.NONE, cancelledRerouting.maneuver)
+
+        val farTurn = coord.onOsmAndSample(
+            OsmAndNavSample(
+                routeActive = true,
+                directionDistanceM = -1,
+                directionTurnType = 2,
+                nextTurnTypeCode = "TL",
+                nextTurnDistanceM = 400,
+                nextTurnName = "Far Ave",
+                leftTimeSec = 60,
+                leftDistanceM = 0
+            )
+        )
+        assertNotNull(farTurn)
+        assertEquals(NavStatus.NAVIGATING, farTurn!!.status)
+        assertEquals(400L, farTurn.distToTurnM)
+
+        val cancelledFar = coord.onOsmAndSample(OsmAndNavSample(routeActive = false))
+        assertNotNull(cancelledFar)
+        assertEquals(NavStatus.IDLE, cancelledFar!!.status)
+        assertEquals(NavManeuver.NONE, cancelledFar.maneuver)
+    }
+
+    @Test
+    fun `does not resurrect stale ARRIVED across OSMAND to DEMO to OSMAND switch`() {
+        val coord = NavSourceCoordinator()
+        coord.selectSource(NavSourceMode.OSMAND)
+
+        coord.onOsmAndSample(
+            OsmAndNavSample(
+                routeActive = true,
+                directionDistanceM = 40,
+                directionTurnType = -1,
+                leftDistanceM = 40,
+                currentTurnName = "Visteon Gate"
+            )
+        )
+        val arrived = coord.onOsmAndSample(OsmAndNavSample(routeActive = false))
+        assertEquals(NavStatus.ARRIVED, arrived?.status)
+
+        // Switch to DEMO, run demo, and switch back to OSMAND while OsmAnd is idle
+        coord.selectSource(NavSourceMode.DEMO)
+        val demo = coord.startOrResumeDemo()
+        assertEquals(NavStatus.NAVIGATING, demo?.status)
+
+        val backToOsmAnd = coord.selectSource(NavSourceMode.OSMAND)
+        assertNotNull(backToOsmAnd)
+        assertEquals(NavStatus.IDLE, backToOsmAnd!!.status)
+
+        // Subsequent 1 Hz idle poll from OsmAnd must not resurrect the old trip's ARRIVED
+        assertNull(coord.onOsmAndSample(OsmAndNavSample(routeActive = false)))
+        assertEquals(NavStatus.IDLE, coord.snapshot().frame.status)
+
+        // Same check when DEMO stays IDLE before switching back to OSMAND
+        coord.onOsmAndSample(
+            OsmAndNavSample(
+                routeActive = true,
+                directionDistanceM = 20,
+                directionTurnType = -1,
+                leftDistanceM = 20
+            )
+        )
+        assertEquals(NavStatus.ARRIVED, coord.onOsmAndSample(OsmAndNavSample(routeActive = false))?.status)
+        coord.selectSource(NavSourceMode.DEMO)
+        coord.resetDemoToIdle()
+        assertNull(coord.selectSource(NavSourceMode.OSMAND))
+        assertNull(coord.onOsmAndSample(OsmAndNavSample(routeActive = false)))
+        assertEquals(NavStatus.IDLE, coord.snapshot().frame.status)
+    }
+
+    @Test
+    fun `deduplicates startOrResumeDemo on paused leg and resetDemoToIdle when already IDLE`() {
+        val coord = NavSourceCoordinator()
+
+        // Already IDLE at startup: reset must not emit redundant frame or advance seq
+        assertNull(coord.resetDemoToIdle())
+        assertEquals(0, coord.snapshot().frame.seq)
+
+        val started = coord.startOrResumeDemo()
+        assertNotNull(started)
+        assertEquals(1, started!!.seq)
+        assertTrue(coord.snapshot().isSimRunning)
+
+        // Pausing keeps current leg visible; resuming must not re-emit identical frame
+        assertNull(coord.pauseDemo())
+        assertFalse(coord.snapshot().isSimRunning)
+
+        val resumed = coord.startOrResumeDemo()
+        assertNull(resumed)
+        assertTrue(coord.snapshot().isSimRunning)
+        assertEquals(1, coord.snapshot().frame.seq)
+
+        val reset = coord.resetDemoToIdle()
+        assertNotNull(reset)
+        assertEquals(NavStatus.IDLE, reset!!.status)
+        assertEquals(2, reset.seq)
+
+        // Repeating reset while IDLE is deduplicated
+        assertNull(coord.resetDemoToIdle())
+        assertEquals(2, coord.snapshot().frame.seq)
+    }
 }

@@ -47,6 +47,9 @@ class OsmAndAidlClient(
     private var isBound = false
 
     @Volatile
+    private var isBindingPending = false
+
+    @Volatile
     private var isActive = false
 
     @Volatile
@@ -60,9 +63,11 @@ class OsmAndAidlClient(
 
     private val pollRunnable = object : Runnable {
         override fun run() {
+            val token = sessionToken.get()
             if (!isActive || isShutdown || aidl == null) return
-            pollAndEmit(sessionToken.get())
-            ipcHandler.postDelayed(this, POLL_INTERVAL_MS)
+            if (pollAndEmit(token) && isActive && !isShutdown && aidl != null && token == sessionToken.get()) {
+                ipcHandler.postDelayed(this, POLL_INTERVAL_MS)
+            }
         }
     }
 
@@ -73,13 +78,15 @@ class OsmAndAidlClient(
         override fun onGpxBitmapCreated(bitmap: AGpxBitmap?) = Unit
 
         override fun updateNavigationInfo(directionInfo: ADirectionInfo?) {
+            if (!isActive || isShutdown) return
             val token = sessionToken.get()
             ipcHandler.post {
                 if (!isActive || isShutdown || token != sessionToken.get()) return@post
                 lastDirectionInfo = directionInfo
                 ipcHandler.removeCallbacks(pollRunnable)
-                pollAndEmit(token)
-                ipcHandler.postDelayed(pollRunnable, POLL_INTERVAL_MS)
+                if (pollAndEmit(token) && isActive && !isShutdown && aidl != null && token == sessionToken.get()) {
+                    ipcHandler.postDelayed(pollRunnable, POLL_INTERVAL_MS)
+                }
             }
         }
 
@@ -91,30 +98,46 @@ class OsmAndAidlClient(
 
     private val serviceConnection = object : ServiceConnection {
         override fun onServiceConnected(name: ComponentName?, service: IBinder?) {
+            if (!isCurrentPackageCallback(name)) {
+                return
+            }
+            isBindingPending = false
             if (!isActive || isShutdown) {
                 safeUnbind()
                 return
             }
             val proxy = IOsmAndAidlInterface.Stub.asInterface(service)
+            if (proxy == null) {
+                handleRemoteDrop("OsmAnd returned a null AIDL binder.")
+                return
+            }
             aidl = proxy
             val pkg = boundPackage
             val token = sessionToken.incrementAndGet()
             ipcHandler.post {
-                initializeSession(proxy, pkg, token)
+                initializeSession(proxy, pkg, token, isFreshBind = true)
             }
         }
 
         override fun onServiceDisconnected(name: ComponentName?) {
+            if (!isCurrentPackageCallback(name)) return
             handleRemoteDrop("OsmAnd service disconnected.")
         }
 
         override fun onBindingDied(name: ComponentName?) {
+            if (!isCurrentPackageCallback(name)) return
             handleRemoteDrop("OsmAnd binding died.")
         }
 
         override fun onNullBinding(name: ComponentName?) {
+            if (!isCurrentPackageCallback(name)) return
             handleRemoteDrop("OsmAnd returned a null AIDL binder.")
         }
+    }
+
+    private fun isCurrentPackageCallback(name: ComponentName?): Boolean {
+        val expectedPkg = boundPackage
+        return name == null || expectedPkg == null || name.packageName == expectedPkg
     }
 
     fun resolveInstalledPackage(): String? {
@@ -168,29 +191,35 @@ class OsmAndAidlClient(
 
         val pkg = resolveInstalledPackage()
         if (pkg == null) {
+            val token = teardownSession(emitDisconnected = false, unbindSynchronously = true)
             boundPackage = null
             emitState(
                 OsmAndLinkStatus.NOT_INSTALLED,
                 null,
-                "Install OsmAnd~ (F-Droid) or OsmAnd to stream live navigation."
+                "Install OsmAnd~ (F-Droid) or OsmAnd to stream live navigation.",
+                expectedToken = token
             )
             return
         }
 
-        if (isBound && aidl != null && boundPackage == pkg) {
-            val proxy = aidl
+        val proxy = aidl
+        if (isBound && proxy != null && boundPackage == pkg) {
+            isBindingPending = false
             val token = sessionToken.incrementAndGet()
             ipcHandler.post {
-                if (proxy != null) {
-                    initializeSession(proxy, pkg, token)
-                }
+                initializeSession(proxy, pkg, token, isFreshBind = false)
             }
             return
         }
 
+        if (isBound && isBindingPending && boundPackage == pkg && proxy == null) {
+            return
+        }
+
+        val token = sessionToken.incrementAndGet()
         safeUnbind()
         boundPackage = pkg
-        emitState(OsmAndLinkStatus.BINDING, pkg, "Connecting to $pkg...")
+        emitState(OsmAndLinkStatus.BINDING, pkg, "Connecting to $pkg...", expectedToken = token)
 
         val bindIntent = Intent(ACTION_AIDL_SERVICE_V2).setPackage(pkg)
         val ok = try {
@@ -200,23 +229,57 @@ class OsmAndAidlClient(
         }
         if (ok) {
             isBound = true
+            isBindingPending = true
         } else {
+            isBindingPending = false
             safeUnbind()
             emitState(
                 OsmAndLinkStatus.DISCONNECTED,
                 pkg,
-                "Unable to bind to $pkg AIDL service."
+                "Unable to bind to $pkg AIDL service.",
+                expectedToken = token
             )
         }
     }
 
     fun disconnect() {
+        teardownSession(emitDisconnected = !isShutdown, unbindSynchronously = isShutdown)
+    }
+
+    fun shutdown() {
+        if (isShutdown) return
+        isShutdown = true
+        teardownSession(emitDisconnected = false, unbindSynchronously = true)
+        ipcThread.quitSafely()
+    }
+
+    private fun teardownSession(
+        emitDisconnected: Boolean,
+        unbindSynchronously: Boolean = isShutdown
+    ): Int {
         isActive = false
+        isBindingPending = false
         val token = sessionToken.incrementAndGet()
         val proxy = aidl
         aidl = null
-
+        val pkg = boundPackage
         ipcHandler.removeCallbacks(pollRunnable)
+
+        if (unbindSynchronously) {
+            if (proxy != null) {
+                ipcHandler.post {
+                    val cbId = navCallbackId
+                    navCallbackId = -1L
+                    lastDirectionInfo = null
+                    if (cbId >= 0L) {
+                        unregisterCallbackQuietly(proxy, cbId)
+                    }
+                }
+            }
+            safeUnbind()
+            return token
+        }
+
         ipcHandler.post {
             val cbId = navCallbackId
             navCallbackId = -1L
@@ -224,42 +287,66 @@ class OsmAndAidlClient(
             if (proxy != null && cbId >= 0L) {
                 unregisterCallbackQuietly(proxy, cbId)
             }
-            if (token == sessionToken.get()) {
+            if (token == sessionToken.get() && !isShutdown) {
                 mainHandler.post {
-                    if (!isActive && !isShutdown) {
-                        onState(OsmAndLinkStatus.DISCONNECTED, boundPackage, "OsmAnd disconnected.")
+                    if (token == sessionToken.get() && !isShutdown) {
+                        safeUnbind()
+                        if (emitDisconnected && !isActive) {
+                            onState(OsmAndLinkStatus.DISCONNECTED, pkg, "OsmAnd disconnected.")
+                        }
                     }
                 }
             }
         }
-        safeUnbind()
+        return token
     }
 
-    fun shutdown() {
-        isShutdown = true
-        disconnect()
-        ipcThread.quitSafely()
-    }
-
-    private fun initializeSession(proxy: IOsmAndAidlInterface, pkg: String?, token: Int) {
+    private fun initializeSession(
+        proxy: IOsmAndAidlInterface,
+        pkg: String?,
+        token: Int,
+        isFreshBind: Boolean
+    ) {
         if (!isActive || isShutdown || token != sessionToken.get()) return
+
+        if (isFreshBind) {
+            navCallbackId = -1L
+            lastDirectionInfo = null
+        }
 
         val appInfo = try {
             proxy.appInfo
         } catch (_: RemoteException) {
-            handleRemoteDrop("OsmAnd IPC error during getAppInfo().")
+            if (token == sessionToken.get()) {
+                handleRemoteDrop("OsmAnd IPC error during getAppInfo().", expectedToken = token)
+            }
             return
         }
 
-        val cbId = if (navCallbackId >= 0L) {
+        if (!isActive || isShutdown || token != sessionToken.get()) return
+
+        val hadExistingCallback = navCallbackId >= 0L
+        val cbId = if (hadExistingCallback) {
             navCallbackId
         } else {
             try {
                 proxy.registerForNavigationUpdates(ANavigationUpdateParams(), aidlCallback)
             } catch (_: RemoteException) {
-                handleRemoteDrop("OsmAnd IPC error registering for navigation updates.")
+                if (token == sessionToken.get()) {
+                    handleRemoteDrop(
+                        "OsmAnd IPC error registering for navigation updates.",
+                        expectedToken = token
+                    )
+                }
                 return
             }
+        }
+
+        if (!isActive || isShutdown || token != sessionToken.get()) {
+            if (!hadExistingCallback && cbId >= 0L) {
+                unregisterCallbackQuietly(proxy, cbId)
+            }
+            return
         }
 
         if (appInfo == null || cbId < 0L) {
@@ -267,10 +354,12 @@ class OsmAndAidlClient(
                 unregisterCallbackQuietly(proxy, cbId)
             }
             navCallbackId = -1L
+            if (!isActive || isShutdown || token != sessionToken.get()) return
             emitState(
                 OsmAndLinkStatus.PERMISSION_REQUIRED,
                 pkg,
-                permissionHelpMessage(pkg)
+                permissionHelpMessage(pkg),
+                expectedToken = token
             )
             return
         }
@@ -285,46 +374,80 @@ class OsmAndAidlClient(
         ipcHandler.postDelayed(pollRunnable, POLL_INTERVAL_MS)
     }
 
-    private fun pollAndEmit(token: Int) {
-        val proxy = aidl ?: return
-        if (!isActive || isShutdown || token != sessionToken.get()) return
+    private fun pollAndEmit(token: Int): Boolean {
+        val proxy = aidl ?: return false
+        if (!isActive || isShutdown || token != sessionToken.get()) return false
         val appInfo = try {
             proxy.appInfo
         } catch (_: RemoteException) {
-            handleRemoteDrop("Lost OsmAnd connection.")
-            return
+            if (token == sessionToken.get()) {
+                handleRemoteDrop("Lost OsmAnd connection.", expectedToken = token)
+            }
+            return false
         }
+        if (!isActive || isShutdown || token != sessionToken.get()) return false
+        val pkg = boundPackage
         if (appInfo == null) {
+            val cbId = navCallbackId
             navCallbackId = -1L
             ipcHandler.removeCallbacks(pollRunnable)
+            if (cbId >= 0L) {
+                unregisterCallbackQuietly(proxy, cbId)
+            }
+            if (!isActive || isShutdown || token != sessionToken.get()) return false
             emitState(
                 OsmAndLinkStatus.PERMISSION_REQUIRED,
-                boundPackage,
-                permissionHelpMessage(boundPackage)
+                pkg,
+                permissionHelpMessage(pkg),
+                expectedToken = token
             )
-            return
+            return false
         }
         val sample = buildSample(appInfo, lastDirectionInfo)
         mainHandler.post {
             if (!isActive || isShutdown || token != sessionToken.get()) return@post
             onSample(sample)
         }
+        return true
     }
 
-    private fun handleRemoteDrop(message: String) {
-        sessionToken.incrementAndGet()
+    private fun handleRemoteDrop(message: String, expectedToken: Int? = null) {
+        val droppedToken = if (expectedToken != null) {
+            val next = expectedToken + 1
+            if (!sessionToken.compareAndSet(expectedToken, next)) {
+                return
+            }
+            next
+        } else {
+            sessionToken.incrementAndGet()
+        }
         val pkg = boundPackage
         aidl = null
+        isBindingPending = false
         ipcHandler.removeCallbacks(pollRunnable)
-        ipcHandler.post {
+        if (Looper.myLooper() == ipcThread.looper) {
             navCallbackId = -1L
             lastDirectionInfo = null
-        }
-        mainHandler.post {
-            safeUnbind()
-            if (isActive && !isShutdown) {
-                onState(OsmAndLinkStatus.DISCONNECTED, pkg, message)
+        } else {
+            ipcHandler.post {
+                if (droppedToken == sessionToken.get()) {
+                    navCallbackId = -1L
+                    lastDirectionInfo = null
+                }
             }
+        }
+        val completeDropOnMain = {
+            if (droppedToken == sessionToken.get() && !isShutdown) {
+                safeUnbind()
+                if (isActive) {
+                    onState(OsmAndLinkStatus.DISCONNECTED, pkg, message)
+                }
+            }
+        }
+        if (Looper.myLooper() == Looper.getMainLooper()) {
+            completeDropOnMain()
+        } else {
+            mainHandler.post(completeDropOnMain)
         }
     }
 
@@ -340,6 +463,7 @@ class OsmAndAidlClient(
     }
 
     private fun safeUnbind() {
+        isBindingPending = false
         if (!isBound) return
         isBound = false
         try {
@@ -348,11 +472,16 @@ class OsmAndAidlClient(
         }
     }
 
-    private fun emitState(status: OsmAndLinkStatus, pkg: String?, message: String) {
+    private fun emitState(
+        status: OsmAndLinkStatus,
+        pkg: String?,
+        message: String,
+        expectedToken: Int? = null
+    ) {
         mainHandler.post {
-            if (!isShutdown) {
-                onState(status, pkg, message)
-            }
+            if (isShutdown) return@post
+            if (expectedToken != null && expectedToken != sessionToken.get()) return@post
+            onState(status, pkg, message)
         }
     }
 
@@ -364,39 +493,18 @@ class OsmAndAidlClient(
         }
     }
 
+    @Suppress("DEPRECATION")
     private fun buildSample(appInfo: AppInfoParams, direction: ADirectionInfo?): OsmAndNavSample {
         val turnBundle: Bundle? = appInfo.turnInfo?.apply {
             classLoader = AppInfoParams::class.java.classLoader
         }
-        val nextType = turnBundle?.getString(KEY_NEXT_TURN_TYPE)
-        val nextDist = if (turnBundle != null && turnBundle.containsKey(KEY_NEXT_TURN_DISTANCE)) {
-            turnBundle.getInt(KEY_NEXT_TURN_DISTANCE)
-        } else {
-            null
-        }
-        val nextName = turnBundle?.getString(KEY_NEXT_TURN_NAME)
-        val currentName = turnBundle?.getString(KEY_CURRENT_TURN_NAME)
-
-        val dirDist = direction?.distanceTo ?: -1
-        val dirTurnType = direction?.turnType ?: -1
-        val dirLeftSide = direction?.isLeftSide ?: false
-
-        val routeActive = (turnBundle != null) ||
-            (appInfo.leftDistance > 0) ||
-            (appInfo.leftTime > 0) ||
-            (dirDist >= 0 && dirTurnType >= 0)
-
-        return OsmAndNavSample(
-            routeActive = routeActive,
-            directionDistanceM = dirDist,
-            directionTurnType = dirTurnType,
-            isLeftSide = dirLeftSide,
-            nextTurnTypeCode = nextType,
-            nextTurnDistanceM = nextDist,
-            nextTurnName = nextName,
-            currentTurnName = currentName,
+        return extractNavSample(
+            turnLookup = turnBundle?.let { bundle -> { key -> bundle.get(key) } },
             leftTimeSec = appInfo.leftTime,
-            leftDistanceM = appInfo.leftDistance
+            leftDistanceM = appInfo.leftDistance,
+            directionDistanceM = direction?.distanceTo ?: -1,
+            directionTurnType = direction?.turnType ?: -1,
+            isLeftSide = direction?.isLeftSide ?: false
         )
     }
 
@@ -417,5 +525,37 @@ class OsmAndAidlClient(
             "net.osmand",      // Play Store free OsmAnd
             "net.osmand.dev"   // Nightly build
         )
+
+        internal fun extractNavSample(
+            turnLookup: ((String) -> Any?)?,
+            leftTimeSec: Int,
+            leftDistanceM: Int,
+            directionDistanceM: Int = -1,
+            directionTurnType: Int = -1,
+            isLeftSide: Boolean = false
+        ): OsmAndNavSample {
+            val nextType = turnLookup?.invoke(KEY_NEXT_TURN_TYPE) as? String
+            val nextDist = turnLookup?.invoke(KEY_NEXT_TURN_DISTANCE) as? Int
+            val nextName = turnLookup?.invoke(KEY_NEXT_TURN_NAME) as? String
+            val currentName = turnLookup?.invoke(KEY_CURRENT_TURN_NAME) as? String
+
+            val routeActive = (turnLookup != null) ||
+                (leftDistanceM > 0) ||
+                (leftTimeSec > 0) ||
+                (directionDistanceM >= 0 && directionTurnType >= 0)
+
+            return OsmAndNavSample(
+                routeActive = routeActive,
+                directionDistanceM = directionDistanceM,
+                directionTurnType = directionTurnType,
+                isLeftSide = isLeftSide,
+                nextTurnTypeCode = nextType,
+                nextTurnDistanceM = nextDist,
+                nextTurnName = nextName,
+                currentTurnName = currentName,
+                leftTimeSec = leftTimeSec,
+                leftDistanceM = leftDistanceM
+            )
+        }
     }
 }

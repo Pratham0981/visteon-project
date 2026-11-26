@@ -199,3 +199,33 @@ Verify the ESP32-S3 bench board boots, initializes `NimBLE`, advertises cleanly 
   - Ran a simulated navigation route in `OsmAnd~` while `OsmAnd~` stayed in the foreground (`net.osmand.plus/.activities.MapActivity`) and `Cluster BLE Companion` streamed in the background via its `connectedDevice` foreground service (`id=401`):
     - Verified live turn frames on `/dev/ttyACM0` (`rx_ok=91 rx_err=0`): `[NAV] seq=63..67 | status=NAVIGATING | maneuver=LEFT | dist=425..366 m | eta=1 min | rem=0.5..0.4 km | street="SH73 Sir M Vishweshwarayya Marg"` advancing onto `[NAV] seq=81 | status=NAVIGATING | maneuver=STRAIGHT | dist=25 m | eta=0 min | rem=0.0 km`.
     - Verified simultaneous bidirectional telemetry over the active OsmAnd BLE link (`preset low` → `batt=18%/11324mV`, `fuel=14%/1060mV`, `flags=0x07 [LOW_BATT|LOW_FUEL|SIM]`, `tx_ntf=2` → `preset ok` `85%/72%`).
+
+---
+
+## Step 4B Hardening — `/interrogate` Swarm Audit Fixes (Lifecycle, OsmAnd IPC & Navigation State) (2026-11-26)
+
+### Fixes Applied
+- **Lifecycle & State Persistence (`ClusterBleService.kt`, `MainActivity.kt`):**
+  - Cleared `bleService = null` and `collectorJob = null` inside `MainActivity.onStop()` so destroyed service references cannot survive unbinding.
+  - Persisted the selected `NavSourceMode` per application context in `ClusterBleService.savedNavModes` (`Collections.synchronizedMap(WeakHashMap<Context, NavSourceMode>())`) and restored `OSMAND` mode + `osmAndClient.connect()` in `ClusterBleService.onCreate()`, plus saved `KEY_NAV_SOURCE_MODE` and `KEY_PENDING_OSMAND_RECONNECT` across `MainActivity` recreation.
+  - Replaced `pendingConnectAfterPrompt` boolean with an explicit `PendingConnectStep` state machine (`NONE`, `AWAITING_PERMISSIONS`, `AWAITING_BLUETOOTH_ENABLE`, `READY_TO_RESUME`, `READY_AFTER_BLUETOOTH`) so Activity rotation during permission or Bluetooth prompts resumes cleanly in `onServiceConnected()` without dropping or duplicating dialogs.
+- **OsmAnd IPC Concurrency & Bundle Boundary (`OsmAndAidlClient.kt`, `OsmAndAidlClientExtractTest.kt`):**
+  - Added `sessionToken` compare-and-set / token checks across `handleRemoteDrop()`, `initializeSession()`, `pollAndEmit()`, and `emitState()`, plus `isBindingPending` tracking so stale remote drops or blocked RPCs never unbind a newer `connect()` session, emit stale `PERMISSION_REQUIRED`, or schedule orphan `pollRunnable` ticks.
+  - Unified teardown via `teardownSession(emitDisconnected, unbindSynchronously)` so normal `disconnect()` runs `unregisterCallbackQuietly()` on `ipcHandler` before unbinding on `mainHandler`, while `shutdown()` and `NOT_INSTALLED` unbind synchronously without leaking bindings.
+  - Extracted pure `OsmAndAidlClient.extractNavSample()` validating `next_turn_distance` with `as? Int` so `null`/non-`Int` bundle values preserve `OsmAndTurnMapper`'s `leftDistanceM` fallback.
+- **Mapper & Coordinator State Machine (`OsmAndTurnMapper.kt`, `NavSourceCoordinator.kt`):**
+  - Widened `etaMin` and `remDist100m` calculations to `Long` before clamping to `0xFFFF` (preventing signed `Int` overflow).
+  - Normalized ASCII control characters inside `pickStreet()` before checking non-emptiness so control-char-only street names fall back to `currentTurnName`.
+  - Replaced raw `wasRouteActive` / `prevLeftDistanceM` with `wasNavigating` (`false` during `REROUTING`) and `approachDistanceM()` (`0..150 m`) so final-leg `0 m` `leftDistanceM` routes still emit `ARRIVE` and `ARRIVED` while cancelling during `REROUTING` returns `IDLE`.
+  - Cleared `latestOsmAndFrame` via `clearOsmAndRouteState()` when switching back to idle `OSMAND` mode, and routed `startOrResumeDemo()` and `resetDemoToIdle()` through `emitIfChanged()` for deduplication.
+
+### Fresh Build, Lint, Unit Test, Adversary Repro & Device Verification
+- **Android Gradle (`./gradlew lintDebug testDebugUnitTest assembleDebug --no-daemon`):** `BUILD SUCCESSFUL`
+  - `lintDebug`: `0 errors`, `53 warnings`.
+  - Unit tests: `32` passed, `0` failed, `0` skipped (`NavSourceCoordinatorTest`: 7, `OsmAndAidlClientExtractTest`: 5, `OsmAndTurnMapperTest`: 6, `NavProtocolTest`: 7, `TelemetryProtocolTest`: 4, `DemoRouteSimulatorTest`: 3).
+  - Debug APK: `android/app/build/outputs/apk/debug/app-debug.apk` (`6.5M`).
+- **Adversarial Repro Suites Against Fixed Code:**
+  - Lifecycle & IPC harness (`./android/adversary-repro/run.sh`): `OK (15 tests)` (`0` failures).
+  - Protocol & integration repro probes: `18/18` in-scope checks passed (`AdversarialInterrogationTest`, excluding dropped legacy `"EXIT2"`) and `probe1..3` + C++ `nav_protocol` cross-checks passed.
+- **Live Phone Check (`I2404`, Android 16 + `OsmAnd~ 5.4.10`):**
+  - Verified toggling `OsmAnd`, pressing `KEYCODE_HOME` (`onStop()` unbind/destroy while BLE disconnected), and returning to `MainActivity` preserves `OSMAND IDLE` (`Connected to net.osmand.plus • Start a route in OsmAnd`).

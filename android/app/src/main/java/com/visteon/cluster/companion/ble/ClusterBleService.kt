@@ -5,6 +5,7 @@ import android.app.NotificationChannel
 import android.app.NotificationManager
 import android.app.PendingIntent
 import android.app.Service
+import android.content.Context
 import android.content.Intent
 import android.content.pm.ServiceInfo
 import android.os.Binder
@@ -28,6 +29,8 @@ import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.launch
+import java.util.Collections
+import java.util.WeakHashMap
 
 class ClusterBleService : Service() {
 
@@ -87,6 +90,12 @@ class ClusterBleService : Service() {
                 }
             }
         )
+
+        if (savedNavModes[modeStoreKey()] == NavSourceMode.OSMAND) {
+            navCoordinator.selectSource(NavSourceMode.OSMAND)
+            _navState.value = navCoordinator.snapshot()
+            osmAndClient.connect()
+        }
 
         serviceScope.launch {
             bleManager.state.collect { state ->
@@ -165,6 +174,7 @@ class ClusterBleService : Service() {
     }
 
     fun selectNavSource(mode: NavSourceMode) {
+        savedNavModes[modeStoreKey()] = mode
         if (mode == navCoordinator.snapshot().sourceMode) return
         simHandler.removeCallbacks(simTickRunnable)
         val frame = navCoordinator.selectSource(mode)
@@ -332,11 +342,16 @@ class ClusterBleService : Service() {
         manager.createNotificationChannel(channel)
     }
 
+    private fun modeStoreKey(): Context = applicationContext ?: this
+
     companion object {
         const val CHANNEL_ID = "cluster_ble_link"
         const val NOTIFICATION_ID = 401
         const val ACTION_SCAN_AND_CONNECT = "com.visteon.cluster.companion.ACTION_SCAN_AND_CONNECT"
         const val ACTION_DISCONNECT = "com.visteon.cluster.companion.ACTION_DISCONNECT"
         private const val SIM_TICK_INTERVAL_MS = 1_000L
+
+        private val savedNavModes: MutableMap<Context, NavSourceMode> =
+            Collections.synchronizedMap(WeakHashMap())
     }
 }

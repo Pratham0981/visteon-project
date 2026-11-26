@@ -33,40 +33,72 @@ import java.util.Locale
 
 class MainActivity : AppCompatActivity() {
 
+    private enum class PendingConnectStep {
+        NONE,
+        AWAITING_PERMISSIONS,
+        AWAITING_BLUETOOTH_ENABLE,
+        READY_TO_RESUME,
+        READY_AFTER_BLUETOOTH
+    }
+
     private lateinit var binding: ActivityMainBinding
     private val timeFormat = SimpleDateFormat("HH:mm:ss", Locale.US)
 
     private var bleService: ClusterBleService? = null
     private var isBound = false
     private var collectorJob: Job? = null
-    private var pendingConnectAfterPrompt = false
+    private var pendingConnectStep = PendingConnectStep.NONE
     private var promptedOptionalPermissions = false
+    private var pendingNavSourceMode: NavSourceMode? = null
+    private var lastKnownNavSourceMode = NavSourceMode.DEMO
+    private var pendingOsmAndReconnect = false
 
     private val permissionLauncher =
         registerForActivityResult(ActivityResultContracts.RequestMultiplePermissions()) {
             refreshReadinessBanner()
-            if (pendingConnectAfterPrompt && BlePermissions.hasBlePermissions(this)) {
-                pendingConnectAfterPrompt = false
-                startBleConnectionFlow()
-            } else {
-                pendingConnectAfterPrompt = false
+            if (pendingConnectStep == PendingConnectStep.AWAITING_PERMISSIONS) {
+                if (!BlePermissions.hasBlePermissions(this)) {
+                    pendingConnectStep = PendingConnectStep.NONE
+                } else if (bleService != null) {
+                    pendingConnectStep = PendingConnectStep.READY_TO_RESUME
+                    startBleConnectionFlow()
+                } else {
+                    // Activity recreated and service still binding; resume in onServiceConnected.
+                    pendingConnectStep = PendingConnectStep.READY_TO_RESUME
+                }
             }
         }
 
     private val enableBluetoothLauncher =
-        registerForActivityResult(ActivityResultContracts.StartActivityForResult()) {
+        registerForActivityResult(ActivityResultContracts.StartActivityForResult()) { result ->
             refreshReadinessBanner()
-            if (pendingConnectAfterPrompt && bleService?.isBluetoothEnabled() == true) {
-                pendingConnectAfterPrompt = false
-                startBleConnectionFlow()
-            } else {
-                pendingConnectAfterPrompt = false
+            if (pendingConnectStep == PendingConnectStep.AWAITING_BLUETOOTH_ENABLE) {
+                val service = bleService
+                if (service != null) {
+                    if (service.isBluetoothEnabled()) {
+                        pendingConnectStep = PendingConnectStep.READY_TO_RESUME
+                        startBleConnectionFlow()
+                    } else {
+                        pendingConnectStep = PendingConnectStep.NONE
+                    }
+                } else if (result.resultCode == RESULT_OK) {
+                    // Activity recreated and service still binding; resume in onServiceConnected.
+                    pendingConnectStep = PendingConnectStep.READY_AFTER_BLUETOOTH
+                } else {
+                    pendingConnectStep = PendingConnectStep.NONE
+                }
             }
         }
 
     private val osmAndPermissionLauncher =
         registerForActivityResult(ActivityResultContracts.StartActivityForResult()) {
-            bleService?.reconnectOsmAnd()
+            val service = bleService
+            if (service != null) {
+                pendingOsmAndReconnect = false
+                service.reconnectOsmAnd()
+            } else {
+                pendingOsmAndReconnect = true
+            }
         }
 
     private val serviceConnection = object : ServiceConnection {
@@ -74,17 +106,59 @@ class MainActivity : AppCompatActivity() {
             val localBinder = service as? ClusterBleService.LocalBinder ?: return
             val boundService = localBinder.getService()
             bleService = boundService
+
+            val pendingMode = pendingNavSourceMode
+            pendingNavSourceMode = null
+            val shouldReconnectOsmAnd = pendingOsmAndReconnect
+            pendingOsmAndReconnect = false
+
+            var switchedToOsmAndNow = false
+            if (pendingMode != null && boundService.navState.value.sourceMode != pendingMode) {
+                boundService.selectNavSource(pendingMode)
+                switchedToOsmAndNow = (pendingMode == NavSourceMode.OSMAND)
+            }
+
             observeServiceFlows()
             refreshReadinessBanner()
-            if (boundService.navState.value.sourceMode == NavSourceMode.OSMAND &&
-                boundService.navState.value.osmAndStatus == OsmAndLinkStatus.PERMISSION_REQUIRED
+
+            val nav = boundService.navState.value
+            if (!switchedToOsmAndNow &&
+                nav.sourceMode == NavSourceMode.OSMAND &&
+                nav.osmAndStatus != OsmAndLinkStatus.BINDING &&
+                (shouldReconnectOsmAnd ||
+                    nav.osmAndStatus == OsmAndLinkStatus.PERMISSION_REQUIRED ||
+                    nav.osmAndStatus == OsmAndLinkStatus.DISCONNECTED)
             ) {
                 boundService.reconnectOsmAnd()
+            }
+
+            when (pendingConnectStep) {
+                PendingConnectStep.READY_TO_RESUME -> {
+                    if (boundService.bleState.value.connectionState == ConnectionState.DISCONNECTED) {
+                        startBleConnectionFlow()
+                    } else {
+                        pendingConnectStep = PendingConnectStep.NONE
+                    }
+                }
+                PendingConnectStep.READY_AFTER_BLUETOOTH -> {
+                    if (boundService.bleState.value.connectionState == ConnectionState.DISCONNECTED &&
+                        BlePermissions.hasBlePermissions(this@MainActivity) &&
+                        boundService.isBluetoothEnabled()
+                    ) {
+                        startBleConnectionFlow()
+                    } else {
+                        pendingConnectStep = PendingConnectStep.NONE
+                    }
+                }
+                PendingConnectStep.NONE,
+                PendingConnectStep.AWAITING_PERMISSIONS,
+                PendingConnectStep.AWAITING_BLUETOOTH_ENABLE -> Unit
             }
         }
 
         override fun onServiceDisconnected(name: ComponentName?) {
             collectorJob?.cancel()
+            collectorJob = null
             bleService = null
         }
     }
@@ -92,8 +166,14 @@ class MainActivity : AppCompatActivity() {
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         if (savedInstanceState != null) {
-            pendingConnectAfterPrompt = savedInstanceState.getBoolean(KEY_PENDING_CONNECT, false)
+            pendingConnectStep = savedInstanceState.getString(KEY_PENDING_CONNECT_STEP)
+                ?.let { runCatching { PendingConnectStep.valueOf(it) }.getOrNull() }
+                ?: PendingConnectStep.NONE
             promptedOptionalPermissions = savedInstanceState.getBoolean(KEY_PROMPTED_OPTIONAL, false)
+            pendingOsmAndReconnect = savedInstanceState.getBoolean(KEY_PENDING_OSMAND_RECONNECT, false)
+            pendingNavSourceMode = savedInstanceState.getString(KEY_NAV_SOURCE_MODE)
+                ?.let { runCatching { NavSourceMode.valueOf(it) }.getOrNull() }
+            lastKnownNavSourceMode = pendingNavSourceMode ?: NavSourceMode.DEMO
         }
         binding = ActivityMainBinding.inflate(layoutInflater)
         setContentView(binding.root)
@@ -104,23 +184,32 @@ class MainActivity : AppCompatActivity() {
 
     override fun onSaveInstanceState(outState: Bundle) {
         super.onSaveInstanceState(outState)
-        outState.putBoolean(KEY_PENDING_CONNECT, pendingConnectAfterPrompt)
+        outState.putString(KEY_PENDING_CONNECT_STEP, pendingConnectStep.name)
         outState.putBoolean(KEY_PROMPTED_OPTIONAL, promptedOptionalPermissions)
+        outState.putBoolean(KEY_PENDING_OSMAND_RECONNECT, pendingOsmAndReconnect)
+        val modeToSave = bleService?.navState?.value?.sourceMode
+            ?: pendingNavSourceMode
+            ?: lastKnownNavSourceMode
+        outState.putString(KEY_NAV_SOURCE_MODE, modeToSave.name)
     }
 
     override fun onStart() {
         super.onStart()
-        val intent = Intent(this, ClusterBleService::class.java)
-        isBound = bindService(intent, serviceConnection, Context.BIND_AUTO_CREATE)
+        if (!isBound) {
+            val intent = Intent(this, ClusterBleService::class.java)
+            isBound = bindService(intent, serviceConnection, Context.BIND_AUTO_CREATE)
+        }
         refreshReadinessBanner()
     }
 
     override fun onStop() {
         collectorJob?.cancel()
+        collectorJob = null
         if (isBound) {
             unbindService(serviceConnection)
             isBound = false
         }
+        bleService = null
         super.onStop()
     }
 
@@ -136,9 +225,10 @@ class MainActivity : AppCompatActivity() {
         binding.btnConnectToggle.setOnClickListener {
             val state = bleService?.bleState?.value?.connectionState ?: ConnectionState.DISCONNECTED
             if (state == ConnectionState.DISCONNECTED) {
-                pendingConnectAfterPrompt = true
+                pendingConnectStep = PendingConnectStep.READY_TO_RESUME
                 startBleConnectionFlow()
             } else {
+                pendingConnectStep = PendingConnectStep.NONE
                 bleService?.disconnect()
             }
         }
@@ -153,7 +243,13 @@ class MainActivity : AppCompatActivity() {
                 R.id.btnSourceOsmAnd -> NavSourceMode.OSMAND
                 else -> NavSourceMode.DEMO
             }
-            val service = bleService ?: return@addOnButtonCheckedListener
+            lastKnownNavSourceMode = mode
+            val service = bleService
+            if (service == null) {
+                pendingNavSourceMode = mode
+                return@addOnButtonCheckedListener
+            }
+            pendingNavSourceMode = null
             if (service.navState.value.sourceMode != mode) {
                 service.selectNavSource(mode)
             }
@@ -209,31 +305,38 @@ class MainActivity : AppCompatActivity() {
 
     private fun startBleConnectionFlow() {
         val missingAll = BlePermissions.missingPermissionsForPrompt(this)
-        if (!BlePermissions.hasBlePermissions(this)) {
+        if (!BlePermissions.hasBlePermissions(this) ||
+            (!promptedOptionalPermissions && missingAll.isNotEmpty())
+        ) {
             promptedOptionalPermissions = true
-            permissionLauncher.launch(missingAll)
-            return
-        }
-        if (!promptedOptionalPermissions && missingAll.isNotEmpty()) {
-            promptedOptionalPermissions = true
+            pendingConnectStep = PendingConnectStep.AWAITING_PERMISSIONS
             permissionLauncher.launch(missingAll)
             return
         }
         val service = bleService ?: return
         if (!service.isBluetoothEnabled()) {
-            requestEnableBluetooth()
+            pendingConnectStep = if (requestEnableBluetooth()) {
+                PendingConnectStep.AWAITING_BLUETOOTH_ENABLE
+            } else {
+                PendingConnectStep.NONE
+            }
             return
         }
-        pendingConnectAfterPrompt = false
+        pendingConnectStep = PendingConnectStep.NONE
         val intent = Intent(this, ClusterBleService::class.java).apply {
             action = ClusterBleService.ACTION_SCAN_AND_CONNECT
         }
         ContextCompat.startForegroundService(this, intent)
     }
 
-    private fun requestEnableBluetooth() {
-        if (!BlePermissions.hasConnectPermission(this)) return
-        enableBluetoothLauncher.launch(Intent(BluetoothAdapter.ACTION_REQUEST_ENABLE))
+    private fun requestEnableBluetooth(): Boolean {
+        if (!BlePermissions.hasConnectPermission(this)) return false
+        return try {
+            enableBluetoothLauncher.launch(Intent(BluetoothAdapter.ACTION_REQUEST_ENABLE))
+            true
+        } catch (_: ActivityNotFoundException) {
+            false
+        }
     }
 
     private fun observeServiceFlows() {
@@ -371,6 +474,7 @@ class MainActivity : AppCompatActivity() {
     }
 
     private fun renderNavState(nav: NavUiSnapshot) {
+        lastKnownNavSourceMode = nav.sourceMode
         val targetToggleId = if (nav.sourceMode == NavSourceMode.OSMAND) {
             R.id.btnSourceOsmAnd
         } else {
@@ -441,7 +545,9 @@ class MainActivity : AppCompatActivity() {
     }
 
     companion object {
-        private const val KEY_PENDING_CONNECT = "pending_connect_after_prompt"
+        private const val KEY_PENDING_CONNECT_STEP = "pending_connect_step"
         private const val KEY_PROMPTED_OPTIONAL = "prompted_optional_permissions"
+        private const val KEY_NAV_SOURCE_MODE = "nav_source_mode"
+        private const val KEY_PENDING_OSMAND_RECONNECT = "pending_osmand_reconnect"
     }
 }
