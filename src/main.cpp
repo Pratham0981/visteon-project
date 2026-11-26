@@ -1,6 +1,7 @@
 #include <Arduino.h>
 #include <NimBLEDevice.h>
 #include <cctype>
+#include <cerrno>
 #include <cstdlib>
 #include <cstring>
 
@@ -17,6 +18,8 @@ uint32_t g_lastHeartbeatMs = 0;
 nav_proto::NavState g_latestNav{};
 char g_cmdBuf[kSerialCmdBufSize]{};
 size_t g_cmdLen = 0;
+bool g_cmdOverflow = false;
+bool g_bleReady = false;
 
 void logLinkEvent(const ble_nav::LinkEvent& evt) {
     switch (evt.type) {
@@ -28,7 +31,7 @@ void logLinkEvent(const ble_nav::LinkEvent& evt) {
                           evt.mtu);
             break;
         case ble_nav::LinkEventType::DISCONNECTED:
-            Serial.printf("[BLE] Client disconnected: %s (reason=0x%02X). Restarting advertising...\n",
+            Serial.printf("[BLE] Client disconnected: %s (reason=0x%X). Restarting advertising...\n",
                           evt.addr,
                           evt.reason);
             break;
@@ -97,7 +100,7 @@ void logTelemetry(const char* prefix,
     } else if (ntfStatus->deferred) {
         ntfNote = "queued(<=1Hz)";
     } else if (ntfStatus->value_changed) {
-        ntfNote = "stored(no-peer)";
+        ntfNote = (ble_nav::connectedCount() == 0) ? "stored(no-peer)" : "stored(no-sub)";
     }
 
     Serial.printf("[TEL] %s: batt=%u%% (%u mV) | fuel=%u%% (%u mV) | flags=0x%02X [%s] -> %s\n",
@@ -153,9 +156,10 @@ bool parseUint32Strict(const char* token, uint32_t maxVal, uint32_t& out) {
             return false;
         }
     }
+    errno = 0;
     char* endPtr = nullptr;
     const unsigned long val = std::strtoul(token, &endPtr, 10);
-    if (endPtr == token || *endPtr != '\0' || val > maxVal) {
+    if (errno == ERANGE || endPtr == token || *endPtr != '\0' || val > maxVal) {
         return false;
     }
     out = static_cast<uint32_t>(val);
@@ -202,23 +206,33 @@ void handleSerialCommand(char* line) {
         *p = static_cast<char>(std::tolower(static_cast<unsigned char>(*p)));
     }
 
+    const char* arg1 = strtok_r(nullptr, " \t", &savePtr);
+    const char* arg2 = strtok_r(nullptr, " \t", &savePtr);
+    const char* extra = strtok_r(nullptr, " \t", &savePtr);
+
     if (std::strcmp(cmd, "help") == 0 || std::strcmp(cmd, "?") == 0) {
+        if (arg1 != nullptr) {
+            Serial.println("[CMD] Usage: help");
+            return;
+        }
         printHelp();
         return;
     }
 
     if (std::strcmp(cmd, "status") == 0 || std::strcmp(cmd, "s") == 0) {
+        if (arg1 != nullptr) {
+            Serial.println("[CMD] Usage: status");
+            return;
+        }
         printStatusSnapshot();
         return;
     }
 
     telemetry_proto::TelemetryState next = ble_nav::currentTelemetry();
-    const char* arg1 = strtok_r(nullptr, " \t", &savePtr);
-    const char* arg2 = strtok_r(nullptr, " \t", &savePtr);
 
     if (std::strcmp(cmd, "batt") == 0 || std::strcmp(cmd, "b") == 0) {
         uint32_t pct = 0;
-        if (!parseUint32Strict(arg1, 100, pct)) {
+        if (arg2 != nullptr || !parseUint32Strict(arg1, 100, pct)) {
             Serial.println("[CMD] Usage: batt <0..100>");
             return;
         }
@@ -229,7 +243,7 @@ void handleSerialCommand(char* line) {
 
     if (std::strcmp(cmd, "fuel") == 0 || std::strcmp(cmd, "f") == 0) {
         uint32_t pct = 0;
-        if (!parseUint32Strict(arg1, 100, pct)) {
+        if (arg2 != nullptr || !parseUint32Strict(arg1, 100, pct)) {
             Serial.println("[CMD] Usage: fuel <0..100>");
             return;
         }
@@ -241,7 +255,7 @@ void handleSerialCommand(char* line) {
     if (std::strcmp(cmd, "set") == 0) {
         uint32_t battPct = 0;
         uint32_t fuelPct = 0;
-        if (!parseUint32Strict(arg1, 100, battPct) || !parseUint32Strict(arg2, 100, fuelPct)) {
+        if (extra != nullptr || !parseUint32Strict(arg1, 100, battPct) || !parseUint32Strict(arg2, 100, fuelPct)) {
             Serial.println("[CMD] Usage: set <batt_pct 0..100> <fuel_pct 0..100>");
             return;
         }
@@ -253,7 +267,7 @@ void handleSerialCommand(char* line) {
 
     if (std::strcmp(cmd, "bmv") == 0) {
         uint32_t mv = 0;
-        if (!parseUint32Strict(arg1, 65535, mv)) {
+        if (arg2 != nullptr || !parseUint32Strict(arg1, 65535, mv)) {
             Serial.println("[CMD] Usage: bmv <0..65535>");
             return;
         }
@@ -264,7 +278,7 @@ void handleSerialCommand(char* line) {
 
     if (std::strcmp(cmd, "fmv") == 0) {
         uint32_t mv = 0;
-        if (!parseUint32Strict(arg1, 65535, mv)) {
+        if (arg2 != nullptr || !parseUint32Strict(arg1, 65535, mv)) {
             Serial.println("[CMD] Usage: fmv <0..65535>");
             return;
         }
@@ -274,7 +288,7 @@ void handleSerialCommand(char* line) {
     }
 
     if (std::strcmp(cmd, "preset") == 0 || std::strcmp(cmd, "p") == 0) {
-        if (arg1 == nullptr) {
+        if (arg1 == nullptr || arg2 != nullptr) {
             Serial.println("[CMD] Usage: preset <full|ok|low|crit>");
             return;
         }
@@ -298,9 +312,14 @@ void pollSerialCommands() {
         if (raw < 0) {
             break;
         }
-        const char c = static_cast<char>(raw);
-        if (c == '\r' || c == '\n') {
-            if (g_cmdLen > 0) {
+        const unsigned char uc = static_cast<unsigned char>(raw);
+        if (uc == '\r' || uc == '\n') {
+            if (g_cmdOverflow) {
+                Serial.printf("[CMD] Command too long (max %u chars); ignored.\n",
+                              static_cast<unsigned>(kSerialCmdBufSize - 1));
+                g_cmdLen = 0;
+                g_cmdOverflow = false;
+            } else if (g_cmdLen > 0) {
                 g_cmdBuf[g_cmdLen] = '\0';
                 Serial.printf("[CMD] > %s\n", g_cmdBuf);
                 handleSerialCommand(g_cmdBuf);
@@ -308,14 +327,19 @@ void pollSerialCommands() {
             }
             continue;
         }
-        if (c == '\b' || c == 0x7F) {
+        if (uc == '\b' || uc == 0x7FU) {
             if (g_cmdLen > 0) {
                 --g_cmdLen;
             }
             continue;
         }
+        if (uc < 0x20U || uc >= 0x7FU) {
+            continue;
+        }
         if (g_cmdLen < (kSerialCmdBufSize - 1)) {
-            g_cmdBuf[g_cmdLen++] = c;
+            g_cmdBuf[g_cmdLen++] = static_cast<char>(uc);
+        } else {
+            g_cmdOverflow = true;
         }
     }
 }
@@ -339,7 +363,8 @@ void setup() {
     telemetry_proto::setBatteryPercent(initialTel, 85);
     telemetry_proto::setFuelPercent(initialTel, 72);
 
-    if (!ble_nav::init(initialTel)) {
+    g_bleReady = ble_nav::init(initialTel);
+    if (!g_bleReady) {
         Serial.println("[BLE] ERROR: Failed to initialize BLE Navigation & Telemetry service!");
         return;
     }
@@ -366,6 +391,11 @@ void setup() {
 }
 
 void loop() {
+    if (!g_bleReady) {
+        delay(250);
+        return;
+    }
+
     ble_nav::LinkEvent linkEvt{};
     while (ble_nav::pollLinkEvent(linkEvt)) {
         logLinkEvent(linkEvt);

@@ -96,7 +96,42 @@ class NavProtocolTest {
     @Test
     fun `rejects malformed lengths and versions`() {
         assertNull(NavProtocol.decode(ByteArray(13)))
+        assertNull(NavProtocol.decode(ByteArray(75)))
         val badVer = NavProtocol.encode(NavFrame()).apply { this[0] = 2 }
         assertNull(NavProtocol.decode(badVer))
+    }
+
+    @Test
+    fun `rejects invalid status maneuver and street length mismatch`() {
+        val badStatus = NavProtocol.encode(NavFrame()).apply { this[2] = 4 }
+        assertNull(NavProtocol.decode(badStatus))
+
+        val badManeuver = NavProtocol.encode(NavFrame()).apply { this[3] = 17 }
+        assertNull(NavProtocol.decode(badManeuver))
+
+        val badStreetLen = NavProtocol.encode(NavFrame(street = "Main")).apply { this[13] = 2 }
+        assertNull(NavProtocol.decode(badStreetLen))
+    }
+
+    @Test
+    fun `preserves unsigned uint32 uint16 upper bounds and sanitizes DEL`() {
+        val frame = NavFrame(
+            seq = 255,
+            status = NavStatus.NAVIGATING,
+            maneuver = NavManeuver.EXIT_RIGHT,
+            roundaboutExit = 255,
+            distToTurnM = 0xFFFF_FFFFL,
+            etaMin = 65535,
+            remDist100m = 65535,
+            street = "Exit\u007FRd"
+        )
+        val decoded = NavProtocol.decode(NavProtocol.encode(frame))
+        assertNotNull(decoded)
+        assertEquals(255, decoded!!.seq)
+        assertEquals(255, decoded.roundaboutExit)
+        assertEquals(0xFFFF_FFFFL, decoded.distToTurnM)
+        assertEquals(65535, decoded.etaMin)
+        assertEquals(65535, decoded.remDist100m)
+        assertEquals("Exit Rd", decoded.street)
     }
 }

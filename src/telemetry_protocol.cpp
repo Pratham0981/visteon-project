@@ -36,31 +36,34 @@ uint8_t clampPercent(uint16_t pct) {
     return pct > 100U ? 100U : static_cast<uint8_t>(pct);
 }
 
-void setBatteryPercent(TelemetryState& state, uint16_t pct) {
+void setBatteryPercent(TelemetryState& state, uint16_t pct, bool simulated) {
     state.batt_pct = clampPercent(pct);
     state.batt_mv = percentToMillivolts(state.batt_pct, kBatteryRange);
-    recomputeFlags(state, true);
+    recomputeFlags(state, simulated);
 }
 
-void setFuelPercent(TelemetryState& state, uint16_t pct) {
+void setFuelPercent(TelemetryState& state, uint16_t pct, bool simulated) {
     state.fuel_pct = clampPercent(pct);
     state.fuel_mv = percentToMillivolts(state.fuel_pct, kFuelRange);
-    recomputeFlags(state, true);
+    recomputeFlags(state, simulated);
 }
 
-void setBatteryMillivolts(TelemetryState& state, uint16_t mv) {
+void setBatteryMillivolts(TelemetryState& state, uint16_t mv, bool simulated) {
     state.batt_mv = mv;
     state.batt_pct = millivoltsToPercent(mv, kBatteryRange);
-    recomputeFlags(state, true);
+    recomputeFlags(state, simulated);
 }
 
-void setFuelMillivolts(TelemetryState& state, uint16_t mv) {
+void setFuelMillivolts(TelemetryState& state, uint16_t mv, bool simulated) {
     state.fuel_mv = mv;
     state.fuel_pct = millivoltsToPercent(mv, kFuelRange);
-    recomputeFlags(state, true);
+    recomputeFlags(state, simulated);
 }
 
 void recomputeFlags(TelemetryState& state, bool simulated) {
+    state.batt_pct = clampPercent(state.batt_pct);
+    state.fuel_pct = clampPercent(state.fuel_pct);
+
     uint8_t flags = 0;
     if (state.batt_pct <= kLowBatteryThresholdPct) {
         flags |= kFlagLowBattery;
@@ -122,7 +125,11 @@ void formatFlags(uint8_t flags, char* out, size_t outLen) {
     }
 
     if (pos == 0) {
-        std::snprintf(out, outLen, "NONE");
+        if (flags != 0) {
+            std::snprintf(out, outLen, "0x%02X", flags);
+        } else {
+            std::snprintf(out, outLen, "NONE");
+        }
     } else {
         out[pos] = '\0';
     }

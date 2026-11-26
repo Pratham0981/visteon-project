@@ -50,4 +50,42 @@ class DemoRouteSimulatorTest {
         assertEquals(NavManeuver.NONE, idle.frame.maneuver)
         assertFalse(idle.isRunning)
     }
+
+    @Test
+    fun `auto advances across legs pauses resumes and wraps seq`() {
+        val sim = DemoRouteSimulator()
+        var snap = sim.startOrResume()
+        var steps = 1
+        while (snap.isRunning && steps < 40) {
+            snap = sim.tick() ?: break
+            steps++
+        }
+        assertFalse(snap.isRunning)
+        assertEquals(NavStatus.ARRIVED, snap.frame.status)
+        assertEquals(NavManeuver.ARRIVE, snap.frame.maneuver)
+        assertEquals(16, snap.frame.seq)
+
+        // Pause and resume mid-leg preserves position
+        val restarted = sim.startOrResume()
+        assertTrue(restarted.isRunning)
+        val paused = sim.pause()
+        assertFalse(paused.isRunning)
+        assertNull(sim.tick())
+        val resumed = sim.startOrResume()
+        assertTrue(resumed.isRunning)
+        assertEquals(restarted.legIndex, resumed.legIndex)
+
+        // Wrap seq past 255 -> 0 (current seq is 17 after restart above)
+        repeat(238) {
+            sim.nextStep()
+        }
+        assertEquals(255, sim.snapshot().frame.seq)
+        val wrapped = sim.nextStep()
+        assertEquals(0, wrapped.frame.seq)
+    }
+
+    @Test(expected = IllegalArgumentException::class)
+    fun `rejects empty route leg list`() {
+        DemoRouteSimulator(emptyList())
+    }
 }

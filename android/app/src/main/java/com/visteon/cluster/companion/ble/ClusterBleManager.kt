@@ -72,6 +72,7 @@ class ClusterBleManager(
 
     private var scanner: BluetoothLeScanner? = null
     private var isScanning = false
+    private var discoveryStarted = false
     private var activeGatt: BluetoothGatt? = null
     private var navChar: BluetoothGattCharacteristic? = null
     private var telemetryChar: BluetoothGattCharacteristic? = null
@@ -171,7 +172,9 @@ class ClusterBleManager(
                 } else {
                     appendLog("MTU request failed (status=$status), keeping ${_state.value.negotiatedMtu}")
                 }
-                safeDiscoverServices(gatt)
+                if (!discoveryStarted) {
+                    safeDiscoverServices(gatt)
+                }
             }
         }
 
@@ -179,8 +182,9 @@ class ClusterBleManager(
             mainHandler.post {
                 if (gatt !== activeGatt) return@post
                 if (status != BluetoothGatt.GATT_SUCCESS) {
-                    appendLog("Service discovery failed (status=$status)")
-                    disconnect()
+                    val reason = "Service discovery failed (status=$status)"
+                    appendLog(reason)
+                    closeActiveGatt(reason)
                     return@post
                 }
 
@@ -192,8 +196,9 @@ class ClusterBleManager(
                 batteryChar = batterySvc?.getCharacteristic(BleConstants.BATTERY_LEVEL_CHAR_UUID)
 
                 if (navChar == null) {
-                    appendLog("Missing Nav Frame characteristic on ${gatt.device.address}")
-                    disconnect()
+                    val reason = "Missing Nav Frame characteristic on ${gatt.device.address}"
+                    appendLog(reason)
+                    closeActiveGatt(reason)
                     return@post
                 }
 
@@ -225,7 +230,7 @@ class ClusterBleManager(
         ) {
             mainHandler.post {
                 if (gatt !== activeGatt) return@post
-                gattQueue.onOperationCompleted()
+                gattQueue.onOperationCompleted(BleGattQueue.OpKind.READ_CHAR, characteristic.uuid)
                 if (status == BluetoothGatt.GATT_SUCCESS) {
                     handleIncomingValue(characteristic.uuid, value, isNotification = false)
                 } else {
@@ -245,7 +250,7 @@ class ClusterBleManager(
                 val copy = characteristic.value?.copyOf() ?: ByteArray(0)
                 mainHandler.post {
                     if (gatt !== activeGatt) return@post
-                    gattQueue.onOperationCompleted()
+                    gattQueue.onOperationCompleted(BleGattQueue.OpKind.READ_CHAR, characteristic.uuid)
                     if (status == BluetoothGatt.GATT_SUCCESS) {
                         handleIncomingValue(characteristic.uuid, copy, isNotification = false)
                     } else {
@@ -288,7 +293,10 @@ class ClusterBleManager(
         ) {
             mainHandler.post {
                 if (gatt !== activeGatt) return@post
-                val completed = gattQueue.onOperationCompleted()
+                val completed = gattQueue.onOperationCompleted(
+                    BleGattQueue.OpKind.WRITE_CHAR,
+                    characteristic.uuid
+                )
                 if (characteristic.uuid == BleConstants.NAV_FRAME_CHAR_UUID) {
                     val sent = (completed as? BleGattQueue.Operation.WriteCharacteristic)?.tag as? NavFrame
                     if (status == BluetoothGatt.GATT_SUCCESS) {
@@ -317,8 +325,9 @@ class ClusterBleManager(
         ) {
             mainHandler.post {
                 if (gatt !== activeGatt) return@post
-                gattQueue.onOperationCompleted()
-                val charTag = descriptor.characteristic.uuid.toString().take(8)
+                val charUuid = descriptor.characteristic.uuid
+                gattQueue.onOperationCompleted(BleGattQueue.OpKind.WRITE_DESC, charUuid)
+                val charTag = charUuid.toString().take(8)
                 if (status == BluetoothGatt.GATT_SUCCESS) {
                     appendLog("Notifications enabled for $charTag")
                 } else {
@@ -491,20 +500,22 @@ class ClusterBleManager(
             closeActiveGatt("connectGatt returned null")
             return
         }
+        discoveryStarted = false
         activeGatt = gatt
         gattQueue.attachGatt(gatt)
     }
 
     @SuppressLint("MissingPermission")
     private fun safeDiscoverServices(gatt: BluetoothGatt) {
+        discoveryStarted = true
         try {
             if (!BlePermissions.hasConnectPermission(appContext) || !gatt.discoverServices()) {
                 appendLog("discoverServices() failed to start")
-                disconnect()
+                closeActiveGatt("Service discovery failed to start")
             }
         } catch (sec: SecurityException) {
             appendLog("discoverServices() security error: ${sec.message}")
-            disconnect()
+            closeActiveGatt("Service discovery permission error")
         }
     }
 
@@ -575,6 +586,7 @@ class ClusterBleManager(
 
     private fun closeActiveGatt(statusMessage: String) {
         gattQueue.attachGatt(null)
+        discoveryStarted = false
         val oldGatt = activeGatt
         activeGatt = null
         navChar = null
@@ -586,7 +598,11 @@ class ClusterBleManager(
             it.copy(
                 connectionState = ConnectionState.DISCONNECTED,
                 negotiatedMtu = 23,
-                statusMessage = statusMessage
+                statusMessage = statusMessage,
+                telemetry = null,
+                batteryServicePct = null,
+                lastTelemetryAtMs = null,
+                lastSentNav = null
             )
         }
     }

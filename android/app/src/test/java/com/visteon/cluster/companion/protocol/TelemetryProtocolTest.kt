@@ -57,5 +57,27 @@ class TelemetryProtocolTest {
         assertEquals(100, TelemetryProtocol.decodeBatteryLevelPct(byteArrayOf(150.toByte())))
         assertNull(TelemetryProtocol.decodeBatteryLevelPct(ByteArray(0)))
         assertNull(TelemetryProtocol.decodeClusterTelemetry(ByteArray(7)))
+        assertNull(TelemetryProtocol.decodeClusterTelemetry(ByteArray(9)))
+    }
+
+    @Test
+    fun `clamps high percentages preserves unsigned uint16 and formats zero flags as NONE`() {
+        // batt=40000mV (0x9C40), 250% -> clamped 100%, fuel=35000mV (0x88B8), 120% -> clamped 100%, flags=0
+        val bytes = byteArrayOf(
+            0x40, 0x9C.toByte(), 250.toByte(),
+            0xB8.toByte(), 0x88.toByte(), 120,
+            0x00, 0x00
+        )
+
+        val telemetry = TelemetryProtocol.decodeClusterTelemetry(bytes)
+        assertNotNull(telemetry)
+        assertEquals(40000, telemetry!!.battMv)
+        assertEquals(100, telemetry.battPct)
+        assertEquals(35000, telemetry.fuelMv)
+        assertEquals(100, telemetry.fuelPct)
+        assertFalse(telemetry.isLowBattery)
+        assertFalse(telemetry.isLowFuel)
+        assertFalse(telemetry.isSimulated)
+        assertEquals("NONE", telemetry.formatFlags())
     }
 }

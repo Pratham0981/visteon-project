@@ -25,6 +25,10 @@ data class SimulatorSnapshot(
 class DemoRouteSimulator(
     private val legs: List<RouteLeg> = DEFAULT_LEGS
 ) {
+    init {
+        require(legs.isNotEmpty()) { "DemoRouteSimulator requires at least one route leg" }
+    }
+
     private var seq = 0
     private var legIndex = 0
     private var currentDistM = 0L

@@ -19,6 +19,7 @@ object BlePermissions {
                 Manifest.permission.BLUETOOTH_CONNECT
             )
             else -> arrayOf(
+                Manifest.permission.ACCESS_COARSE_LOCATION,
                 Manifest.permission.ACCESS_FINE_LOCATION
             )
         }

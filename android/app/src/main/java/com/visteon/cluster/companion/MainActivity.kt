@@ -77,11 +77,21 @@ class MainActivity : AppCompatActivity() {
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
+        if (savedInstanceState != null) {
+            pendingConnectAfterPrompt = savedInstanceState.getBoolean(KEY_PENDING_CONNECT, false)
+            promptedOptionalPermissions = savedInstanceState.getBoolean(KEY_PROMPTED_OPTIONAL, false)
+        }
         binding = ActivityMainBinding.inflate(layoutInflater)
         setContentView(binding.root)
 
         setupClickListeners()
         refreshReadinessBanner()
+    }
+
+    override fun onSaveInstanceState(outState: Bundle) {
+        super.onSaveInstanceState(outState)
+        outState.putBoolean(KEY_PENDING_CONNECT, pendingConnectAfterPrompt)
+        outState.putBoolean(KEY_PROMPTED_OPTIONAL, promptedOptionalPermissions)
     }
 
     override fun onStart() {
@@ -102,9 +112,8 @@ class MainActivity : AppCompatActivity() {
 
     private fun setupClickListeners() {
         binding.btnGrantPermissions.setOnClickListener {
-            val missing = BlePermissions.missingPermissionsForPrompt(this)
-            if (missing.isNotEmpty()) {
-                permissionLauncher.launch(missing)
+            if (!BlePermissions.hasBlePermissions(this)) {
+                permissionLauncher.launch(BlePermissions.missingPermissionsForPrompt(this))
             } else if (bleService?.isBluetoothEnabled() == false) {
                 requestEnableBluetooth()
             }
@@ -290,6 +299,9 @@ class MainActivity : AppCompatActivity() {
             binding.tvFuelWarn.visibility = View.GONE
 
             binding.tvTelemetrySourceBadge.text = "--"
+            binding.tvTelemetrySourceBadge.setTextColor(
+                ContextCompat.getColor(this, R.color.text_secondary)
+            )
             val basStr = state.batteryServicePct?.let { "$it%" } ?: "--%"
             binding.tvTelemetryMeta.text = "SIG 0x2A19: $basStr  |  Flags: --  |  Waiting for telemetry"
         }
@@ -344,5 +356,10 @@ class MainActivity : AppCompatActivity() {
             frame.status == NavStatus.NAVIGATING -> getString(R.string.action_resume_route)
             else -> getString(R.string.action_start_route)
         }
+    }
+
+    companion object {
+        private const val KEY_PENDING_CONNECT = "pending_connect_after_prompt"
+        private const val KEY_PROMPTED_OPTIONAL = "prompted_optional_permissions"
     }
 }

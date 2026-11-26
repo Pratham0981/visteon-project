@@ -40,11 +40,52 @@ DecodeError decode(const uint8_t* data, size_t len, NavState& out) {
     out.rem_dist_100m = static_cast<uint16_t>(data[11]) |
                         (static_cast<uint16_t>(data[12]) << 8);
     out.street_len = streetLen;
+    std::memset(out.street, 0, sizeof(out.street));
 
-    for (uint8_t i = 0; i < streetLen; ++i) {
-        const uint8_t c = data[kHeaderSize + i];
-        // Sanitize ASCII control bytes while keeping printable ASCII and UTF-8 multibyte sequences intact.
-        out.street[i] = (c < 0x20 || c == 0x7F) ? ' ' : static_cast<char>(c);
+    // Sanitize ASCII control bytes and replace malformed UTF-8 sequences so UI tasks get clean UTF-8.
+    uint8_t i = 0;
+    while (i < streetLen) {
+        const uint8_t b0 = data[kHeaderSize + i];
+        if (b0 < 0x80U) {
+            out.street[i] = (b0 < 0x20U || b0 == 0x7FU) ? ' ' : static_cast<char>(b0);
+            ++i;
+            continue;
+        }
+
+        auto isCont = [](uint8_t b) { return (b & 0xC0U) == 0x80U; };
+        uint8_t seqLen = 0;
+        if (b0 >= 0xC2U && b0 <= 0xDFU && i + 1 < streetLen) {
+            if (isCont(data[kHeaderSize + i + 1])) {
+                seqLen = 2;
+            }
+        } else if (b0 >= 0xE0U && b0 <= 0xEFU && i + 2 < streetLen) {
+            const uint8_t b1 = data[kHeaderSize + i + 1];
+            const uint8_t b2 = data[kHeaderSize + i + 2];
+            const bool validE0 = (b0 != 0xE0U) || (b1 >= 0xA0U);
+            const bool validED = (b0 != 0xEDU) || (b1 <= 0x9FU);
+            if (isCont(b1) && isCont(b2) && validE0 && validED) {
+                seqLen = 3;
+            }
+        } else if (b0 >= 0xF0U && b0 <= 0xF4U && i + 3 < streetLen) {
+            const uint8_t b1 = data[kHeaderSize + i + 1];
+            const uint8_t b2 = data[kHeaderSize + i + 2];
+            const uint8_t b3 = data[kHeaderSize + i + 3];
+            const bool validF0 = (b0 != 0xF0U) || (b1 >= 0x90U);
+            const bool validF4 = (b0 != 0xF4U) || (b1 <= 0x8FU);
+            if (isCont(b1) && isCont(b2) && isCont(b3) && validF0 && validF4) {
+                seqLen = 4;
+            }
+        }
+
+        if (seqLen > 0) {
+            for (uint8_t k = 0; k < seqLen; ++k) {
+                out.street[i + k] = static_cast<char>(data[kHeaderSize + i + k]);
+            }
+            i = static_cast<uint8_t>(i + seqLen);
+        } else {
+            out.street[i] = '?';
+            ++i;
+        }
     }
     out.street[streetLen] = '\0';
     return DecodeError::OK;

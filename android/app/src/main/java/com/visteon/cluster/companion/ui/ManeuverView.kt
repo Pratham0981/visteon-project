@@ -22,6 +22,9 @@ class ManeuverView @JvmOverloads constructor(
 
     private var maneuver: NavManeuver = NavManeuver.NONE
     private var roundaboutExit: Int = 0
+    private val drawPath = Path()
+    private val drawRect = RectF()
+    private val arrowHeadPath = Path()
 
     private val strokePaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
         style = Paint.Style.STROKE
@@ -51,21 +54,29 @@ class ManeuverView @JvmOverloads constructor(
         if (this.maneuver == maneuver && this.roundaboutExit == roundaboutExit) return
         this.maneuver = maneuver
         this.roundaboutExit = roundaboutExit
+        contentDescription = if (maneuver == NavManeuver.ROUNDABOUT && roundaboutExit > 0) {
+            "Maneuver: ${maneuver.label}, exit $roundaboutExit"
+        } else {
+            "Maneuver: ${maneuver.label}"
+        }
         invalidate()
     }
 
     override fun onDraw(canvas: Canvas) {
         super.onDraw(canvas)
-        val size = minOf(width, height).toFloat()
+        val availW = (width - paddingLeft - paddingRight).coerceAtLeast(0)
+        val availH = (height - paddingTop - paddingBottom).coerceAtLeast(0)
+        val size = minOf(availW, availH).toFloat()
         if (size <= 0f) return
 
         val strokeW = size * 0.095f
         strokePaint.strokeWidth = strokeW
         mutedPaint.strokeWidth = strokeW * 0.72f
+        mutedPaint.alpha = 255
         val headLen = size * 0.19f
 
-        val cx = width * 0.5f
-        val cy = height * 0.5f
+        val cx = paddingLeft + availW * 0.5f
+        val cy = paddingTop + availH * 0.5f
         val s = size * 0.36f
 
         when (maneuver) {
@@ -80,50 +91,46 @@ class ManeuverView @JvmOverloads constructor(
 
             NavManeuver.SLIGHT_LEFT, NavManeuver.SLIGHT_RIGHT -> {
                 drawMirrored(canvas, cx, cy, maneuver == NavManeuver.SLIGHT_RIGHT) {
-                    val path = Path().apply {
-                        moveTo(cx + s * 0.15f, cy + s)
-                        lineTo(cx + s * 0.15f, cy + s * 0.05f)
-                        lineTo(cx - s * 0.55f, cy - s * 0.75f)
-                    }
-                    canvas.drawPath(path, strokePaint)
+                    drawPath.reset()
+                    drawPath.moveTo(cx + s * 0.15f, cy + s)
+                    drawPath.lineTo(cx + s * 0.15f, cy + s * 0.05f)
+                    drawPath.lineTo(cx - s * 0.55f, cy - s * 0.75f)
+                    canvas.drawPath(drawPath, strokePaint)
                     drawArrowHead(canvas, cx + s * 0.15f, cy + s * 0.05f, cx - s * 0.55f, cy - s * 0.75f, headLen)
                 }
             }
 
             NavManeuver.LEFT, NavManeuver.RIGHT -> {
                 drawMirrored(canvas, cx, cy, maneuver == NavManeuver.RIGHT) {
-                    val path = Path().apply {
-                        moveTo(cx + s * 0.25f, cy + s)
-                        lineTo(cx + s * 0.25f, cy - s * 0.15f)
-                        lineTo(cx - s * 0.7f, cy - s * 0.15f)
-                    }
-                    canvas.drawPath(path, strokePaint)
+                    drawPath.reset()
+                    drawPath.moveTo(cx + s * 0.25f, cy + s)
+                    drawPath.lineTo(cx + s * 0.25f, cy - s * 0.15f)
+                    drawPath.lineTo(cx - s * 0.7f, cy - s * 0.15f)
+                    canvas.drawPath(drawPath, strokePaint)
                     drawArrowHead(canvas, cx + s * 0.25f, cy - s * 0.15f, cx - s * 0.7f, cy - s * 0.15f, headLen)
                 }
             }
 
             NavManeuver.SHARP_LEFT, NavManeuver.SHARP_RIGHT -> {
                 drawMirrored(canvas, cx, cy, maneuver == NavManeuver.SHARP_RIGHT) {
-                    val path = Path().apply {
-                        moveTo(cx + s * 0.3f, cy + s)
-                        lineTo(cx + s * 0.3f, cy - s * 0.45f)
-                        lineTo(cx - s * 0.6f, cy + s * 0.45f)
-                    }
-                    canvas.drawPath(path, strokePaint)
+                    drawPath.reset()
+                    drawPath.moveTo(cx + s * 0.3f, cy + s)
+                    drawPath.lineTo(cx + s * 0.3f, cy - s * 0.45f)
+                    drawPath.lineTo(cx - s * 0.6f, cy + s * 0.45f)
+                    canvas.drawPath(drawPath, strokePaint)
                     drawArrowHead(canvas, cx + s * 0.3f, cy - s * 0.45f, cx - s * 0.6f, cy + s * 0.45f, headLen)
                 }
             }
 
             NavManeuver.UTURN_LEFT, NavManeuver.UTURN_RIGHT -> {
                 drawMirrored(canvas, cx, cy, maneuver == NavManeuver.UTURN_RIGHT) {
-                    val arcRect = RectF(cx - s * 0.45f, cy - s * 0.75f, cx + s * 0.45f, cy + s * 0.15f)
-                    val path = Path().apply {
-                        moveTo(cx + s * 0.45f, cy + s)
-                        lineTo(cx + s * 0.45f, cy - s * 0.3f)
-                        arcTo(arcRect, 0f, -180f, false)
-                        lineTo(cx - s * 0.45f, cy + s * 0.55f)
-                    }
-                    canvas.drawPath(path, strokePaint)
+                    drawRect.set(cx - s * 0.45f, cy - s * 0.75f, cx + s * 0.45f, cy + s * 0.15f)
+                    drawPath.reset()
+                    drawPath.moveTo(cx + s * 0.45f, cy + s)
+                    drawPath.lineTo(cx + s * 0.45f, cy - s * 0.3f)
+                    drawPath.arcTo(drawRect, 0f, -180f, false)
+                    drawPath.lineTo(cx - s * 0.45f, cy + s * 0.55f)
+                    canvas.drawPath(drawPath, strokePaint)
                     drawArrowHead(canvas, cx - s * 0.45f, cy - s * 0.2f, cx - s * 0.45f, cy + s * 0.55f, headLen)
                 }
             }
@@ -142,25 +149,34 @@ class ManeuverView @JvmOverloads constructor(
 
             NavManeuver.MERGE -> {
                 canvas.drawLine(cx - s * 0.55f, cy + s, cx, cy, mutedPaint)
-                drawArrowSegment(canvas, cx + s * 0.55f, cy + s, cx, cy - s * 0.85f, headLen)
+                drawPath.reset()
+                drawPath.moveTo(cx + s * 0.55f, cy + s)
+                drawPath.lineTo(cx, cy)
+                drawPath.lineTo(cx, cy - s * 0.85f)
+                canvas.drawPath(drawPath, strokePaint)
+                drawArrowHead(canvas, cx, cy, cx, cy - s * 0.85f, headLen)
             }
 
             NavManeuver.KEEP_LEFT, NavManeuver.KEEP_RIGHT -> {
                 drawMirrored(canvas, cx, cy, maneuver == NavManeuver.KEEP_RIGHT) {
                     canvas.drawLine(cx, cy + s, cx, cy, mutedPaint)
                     canvas.drawLine(cx, cy, cx + s * 0.55f, cy - s * 0.75f, mutedPaint)
-                    drawArrowSegment(canvas, cx, cy + s, cx - s * 0.5f, cy - s * 0.8f, headLen)
+                    drawPath.reset()
+                    drawPath.moveTo(cx, cy + s)
+                    drawPath.lineTo(cx, cy)
+                    drawPath.lineTo(cx - s * 0.5f, cy - s * 0.8f)
+                    canvas.drawPath(drawPath, strokePaint)
+                    drawArrowHead(canvas, cx, cy, cx - s * 0.5f, cy - s * 0.8f, headLen)
                 }
             }
 
             NavManeuver.EXIT_LEFT, NavManeuver.EXIT_RIGHT -> {
                 drawMirrored(canvas, cx, cy, maneuver == NavManeuver.EXIT_RIGHT) {
                     canvas.drawLine(cx + s * 0.25f, cy + s, cx + s * 0.25f, cy - s * 0.9f, mutedPaint)
-                    val path = Path().apply {
-                        moveTo(cx + s * 0.25f, cy + s * 0.2f)
-                        lineTo(cx - s * 0.65f, cy - s * 0.65f)
-                    }
-                    canvas.drawPath(path, strokePaint)
+                    drawPath.reset()
+                    drawPath.moveTo(cx + s * 0.25f, cy + s * 0.2f)
+                    drawPath.lineTo(cx - s * 0.65f, cy - s * 0.65f)
+                    canvas.drawPath(drawPath, strokePaint)
                     drawArrowHead(canvas, cx + s * 0.25f, cy + s * 0.2f, cx - s * 0.65f, cy - s * 0.65f, headLen)
                 }
             }
@@ -190,18 +206,17 @@ class ManeuverView @JvmOverloads constructor(
     private fun drawArrowHead(canvas: Canvas, x1: Float, y1: Float, x2: Float, y2: Float, headLen: Float) {
         val angle = atan2((y2 - y1).toDouble(), (x2 - x1).toDouble())
         val wingAngle = Math.toRadians(36.0)
-        val p = Path().apply {
-            moveTo(x2, y2)
-            lineTo(
-                (x2 - headLen * cos(angle - wingAngle)).toFloat(),
-                (y2 - headLen * sin(angle - wingAngle)).toFloat()
-            )
-            moveTo(x2, y2)
-            lineTo(
-                (x2 - headLen * cos(angle + wingAngle)).toFloat(),
-                (y2 - headLen * sin(angle + wingAngle)).toFloat()
-            )
-        }
-        canvas.drawPath(p, strokePaint)
+        arrowHeadPath.reset()
+        arrowHeadPath.moveTo(x2, y2)
+        arrowHeadPath.lineTo(
+            (x2 - headLen * cos(angle - wingAngle)).toFloat(),
+            (y2 - headLen * sin(angle - wingAngle)).toFloat()
+        )
+        arrowHeadPath.moveTo(x2, y2)
+        arrowHeadPath.lineTo(
+            (x2 - headLen * cos(angle + wingAngle)).toFloat(),
+            (y2 - headLen * sin(angle + wingAngle)).toFloat()
+        )
+        canvas.drawPath(arrowHeadPath, strokePaint)
     }
 }

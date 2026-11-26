@@ -148,3 +148,28 @@ Verify the ESP32-S3 bench board boots, initializes `NimBLE`, advertises cleanly 
   - Connected to `Cluster-BLE` (`1C:DB:D4:44:58:15`), negotiated `MTU = 256` (`253 B` ATT payload), and subscribed to `0x2902` notifications on both `Cluster Telemetry` and SIG `0x2A19`.
   - Verified full 6-leg demo route transmission (`seq=33..48`, ESP32 `rx_ok=44 rx_err=0`, ending in `ARRIVED "Test Lab Destination"`), plus post-reset `Next Step` / `Reset Idle` (`seq=1..2`, `rx_ok=2 rx_err=0`).
   - Verified 10-second live telemetry preset sweep (`preset full` `100%/100%` `12800mV/4500mV` `SIM` → `preset ok` `85%/72%` → `preset low` `18%/14%` `LOW_BATT|LOW_FUEL|SIM` → `preset crit` `5%/3%` `LOW_BATT|LOW_FUEL|SIM` → `preset ok` `85%/72%`), confirming live `LOW BATT` / `LOW FUEL` badges and matching `0x2A19` updates on the phone UI (`tx_ntf=10`, `RX: 6`).
+
+---
+
+## Step 4A Hardening — Swarm Audit Fixes (Android Lint, Lifecycle, GATT Queue & ESP32 Telemetry/CLI) (2026-11-26)
+
+### Fixes Applied
+- **Android Manifest & Permissions (`AndroidManifest.xml`, `BlePermissions.kt`, `MainActivity.kt`):**
+  - Added `ACCESS_COARSE_LOCATION` (`maxSdkVersion="30"`) alongside `ACCESS_FINE_LOCATION` to fix the `CoarseFineLocation` Android Lint error.
+  - Fixed `btnGrantPermissions` so tapping `"Enable Bluetooth"` opens Bluetooth settings when BLE permissions are already granted even if optional `POST_NOTIFICATIONS` was declined, and preserved prompt state across activity recreation (`onSaveInstanceState`).
+- **Android BLE Service, Queue & Manager (`ClusterBleService.kt`, `BleGattQueue.kt`, `ClusterBleManager.kt`):**
+  - Fixed `ClusterBleService` foreground-service start/stop contract (`promoteToForegroundIfPermitted()` before early exit, `stopSelf()` on disconnect/scan-timeout after active session), added `FOREGROUND_SERVICE_IMMEDIATE` for Android 14–16 immediate notification display, deduplicated unchanged notification updates, and removed the obsolete `< O` SDK check.
+  - Added typed `(OpKind, UUID)` callback matching and API 33+ error status logging to `BleGattQueue` so late callbacks after a `4000 ms` timeout cannot pop the next in-flight GATT operation.
+  - Guarded `ClusterBleManager.onMtuChanged` against duplicate service discovery, preserved discovery error messages instead of overwriting with `"Disconnected by user"`, and cleared stale telemetry/nav state on disconnect.
+- **Android UI & Simulator (`ManeuverView.kt`, `activity_main.xml`, `DemoRouteSimulator.kt`, `*Test.kt`):**
+  - Reset `mutedPaint.alpha` in `ManeuverView.onDraw()`, reused pre-allocated `Path`/`RectF` objects (eliminating all 6 `DrawAllocation` lint warnings), respected view padding, updated TalkBack `contentDescription`, aligned `MERGE`/`KEEP_*` strokes, set `48dp` `minHeight` on `btnRefreshTelemetry`, aligned the 3 simulator buttons onto one row (`132 px` height), and added `require(legs.isNotEmpty())` to `DemoRouteSimulator`.
+  - Expanded JVM unit tests from `9` to `14` (`NavProtocolTest`: 7, `TelemetryProtocolTest`: 4, `DemoRouteSimulatorTest`: 3).
+- **ESP32 Firmware (`include/telemetry_protocol.h`, `src/telemetry_protocol.cpp`, `src/nav_protocol.cpp`, `src/ble_nav_service.cpp`, `src/main.cpp`):**
+  - Tracked per-characteristic `0x2902` CCCD subscribed handles (`portMUX_TYPE` protected across Core 0/Core 1) and sent explicit stack-buffered `notify(frame, len, handle)` frames so `tx_ntf` counts only real subscribed deliveries and pre-CCCD updates are not dropped.
+  - Added `bool simulated = true` to `telemetry_protocol` setters (preparing for `ADS1115`), clamped percentages inside `recomputeFlags()`, formatted unknown flag bits safely, added UTF-8 sequence validation/sanitization in `nav_protocol::decode()`, and hardened `src/main.cpp` serial CLI parsing (trailing-token rejection, `>63`-char overflow rejection, `ERANGE` check, non-printable filtering, and `g_bleReady` loop guard).
+
+### Fresh Build, Lint, Unit Test & Live OTA Verification
+- **PlatformIO Builds (`bench_esp32s3` & `target_esp32s3_lcd5`):** `SUCCESS` (`0` warnings; `bench_esp32s3`: `581,609 B` image, `33,632 B` / `10.3%` RAM, `572,293 B` / `17.1%` Flash; `target_esp32s3_lcd5`: `581,689 B` image, `33,632 B` / `10.3%` RAM, `572,373 B` / `8.7%` Flash).
+- **Android Gradle (`./gradlew lintDebug testDebugUnitTest assembleDebug --no-daemon --rerun-tasks`):** `BUILD SUCCESSFUL` (`lintDebug`: `0 errors`, `60 warnings`; unit tests: `14` passed, `0` failed, `0` skipped; `app-debug.apk`: `5.5M`).
+- **Live Hardware OTA (`/dev/ttyACM0` + Android 16 `I2404`):**
+  - Verified serial CLI validation (`batt 50 99`, `status foo`, `>63`-char command rejection) and full BLE lifecycle (`MTU 256`, immediate foreground notification `active_notification=True`, 6-leg Demo Route + `Next Step` + `Reset Idle` `rx_ok=18 rx_err=0`, telemetry sweep + 150 ms `batt 60`/`65` `queued(<=1Hz)` → `Flushed` `tx_ntf=14` / phone `RX: 8`, clean disconnect `reason=0x213` restoring `adv=yes` and clearing UI telemetry + `startRequested=false`).

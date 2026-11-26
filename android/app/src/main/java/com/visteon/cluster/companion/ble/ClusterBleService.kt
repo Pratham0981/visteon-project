@@ -41,6 +41,8 @@ class ClusterBleService : Service() {
     private val _simState = MutableStateFlow(simulator.snapshot())
 
     private var isForegroundActive = false
+    private var hasActiveBleSession = false
+    private var lastNotificationBody: String? = null
 
     val bleState: StateFlow<ClusterBleUiState> get() = bleManager.state
     val simState: StateFlow<SimulatorSnapshot> get() = _simState.asStateFlow()
@@ -67,14 +69,19 @@ class ClusterBleService : Service() {
 
         serviceScope.launch {
             bleManager.state.collect { state ->
-                if (state.connectionState == ConnectionState.DISCONNECTED && simulator.isRunning) {
-                    pauseDemoRoute()
-                }
-                if (isForegroundActive) {
-                    if (state.connectionState == ConnectionState.DISCONNECTED) {
-                        stopForegroundCompat()
-                    } else {
+                if (state.connectionState != ConnectionState.DISCONNECTED) {
+                    hasActiveBleSession = true
+                    if (isForegroundActive) {
                         updateNotification(state)
+                    }
+                } else {
+                    if (simulator.isRunning) {
+                        pauseDemoRoute()
+                    }
+                    if (hasActiveBleSession) {
+                        hasActiveBleSession = false
+                        stopForegroundCompat()
+                        stopSelf()
                     }
                 }
             }
@@ -84,14 +91,12 @@ class ClusterBleService : Service() {
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
         when (intent?.action) {
             ACTION_SCAN_AND_CONNECT -> {
+                promoteToForegroundIfPermitted()
                 if (BlePermissions.hasBlePermissions(this) && bleManager.isBluetoothEnabled()) {
-                    promoteToForegroundIfPermitted()
                     bleManager.startScanAndConnect()
-                    if (bleManager.state.value.connectionState == ConnectionState.DISCONNECTED) {
-                        stopForegroundCompat()
-                        stopSelf()
-                    }
-                } else {
+                }
+                if (bleManager.state.value.connectionState == ConnectionState.DISCONNECTED) {
+                    hasActiveBleSession = false
                     stopForegroundCompat()
                     stopSelf()
                 }
@@ -115,6 +120,7 @@ class ClusterBleService : Service() {
     fun isBluetoothEnabled(): Boolean = bleManager.isBluetoothEnabled()
 
     fun disconnect() {
+        hasActiveBleSession = false
         pauseDemoRoute()
         bleManager.disconnect()
         stopForegroundCompat()
@@ -179,17 +185,35 @@ class ClusterBleService : Service() {
     }
 
     private fun stopForegroundCompat() {
+        lastNotificationBody = null
         if (!isForegroundActive) return
         stopForeground(STOP_FOREGROUND_REMOVE)
         isForegroundActive = false
     }
 
     private fun updateNotification(state: ClusterBleUiState) {
+        val body = notificationBody(state)
+        if (body == lastNotificationBody) {
+            return
+        }
+        lastNotificationBody = body
         val manager = getSystemService(NotificationManager::class.java)
-        manager.notify(NOTIFICATION_ID, buildNotification(state))
+        manager.notify(NOTIFICATION_ID, buildNotification(state, body))
     }
 
-    private fun buildNotification(state: ClusterBleUiState): Notification {
+    private fun notificationBody(state: ClusterBleUiState): String {
+        val tel = state.telemetry
+        return if (tel != null) {
+            "${state.connectionState.label} • Batt ${tel.battPct}% • Fuel ${tel.fuelPct}%"
+        } else {
+            state.statusMessage
+        }
+    }
+
+    private fun buildNotification(
+        state: ClusterBleUiState,
+        body: String = notificationBody(state)
+    ): Notification {
         val launchIntent = PendingIntent.getActivity(
             this,
             0,
@@ -208,36 +232,29 @@ class ClusterBleService : Service() {
             PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
         )
 
-        val tel = state.telemetry
-        val body = if (tel != null) {
-            "${state.connectionState.label} • Batt ${tel.battPct}% • Fuel ${tel.fuelPct}%"
-        } else {
-            state.statusMessage
-        }
-
+        lastNotificationBody = body
         return NotificationCompat.Builder(this, CHANNEL_ID)
             .setSmallIcon(R.drawable.ic_cluster_link)
             .setContentTitle(getString(R.string.app_name))
             .setContentText(body)
             .setOngoing(true)
             .setOnlyAlertOnce(true)
+            .setForegroundServiceBehavior(NotificationCompat.FOREGROUND_SERVICE_IMMEDIATE)
             .setContentIntent(launchIntent)
             .addAction(0, getString(R.string.action_disconnect), disconnectIntent)
             .build()
     }
 
     private fun ensureNotificationChannel() {
-        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
-            val channel = NotificationChannel(
-                CHANNEL_ID,
-                getString(R.string.notification_channel_name),
-                NotificationManager.IMPORTANCE_LOW
-            ).apply {
-                description = getString(R.string.notification_channel_desc)
-            }
-            val manager = getSystemService(NotificationManager::class.java)
-            manager.createNotificationChannel(channel)
+        val channel = NotificationChannel(
+            CHANNEL_ID,
+            getString(R.string.notification_channel_name),
+            NotificationManager.IMPORTANCE_LOW
+        ).apply {
+            description = getString(R.string.notification_channel_desc)
         }
+        val manager = getSystemService(NotificationManager::class.java)
+        manager.createNotificationChannel(channel)
     }
 
     companion object {

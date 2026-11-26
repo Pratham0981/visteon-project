@@ -49,10 +49,10 @@ struct TelemetryState {
 
 uint8_t clampPercent(uint16_t pct);
 
-void setBatteryPercent(TelemetryState& state, uint16_t pct);
-void setFuelPercent(TelemetryState& state, uint16_t pct);
-void setBatteryMillivolts(TelemetryState& state, uint16_t mv);
-void setFuelMillivolts(TelemetryState& state, uint16_t mv);
+void setBatteryPercent(TelemetryState& state, uint16_t pct, bool simulated = true);
+void setFuelPercent(TelemetryState& state, uint16_t pct, bool simulated = true);
+void setBatteryMillivolts(TelemetryState& state, uint16_t mv, bool simulated = true);
+void setFuelMillivolts(TelemetryState& state, uint16_t mv, bool simulated = true);
 
 /**
  * @brief Refresh warning and source flags from current battery/fuel percentages.

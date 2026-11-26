@@ -195,9 +195,8 @@
                         android:id="@+id/btnRefreshTelemetry"
                         style="@style/Widget.Material3.Button.OutlinedButton"
                         android:layout_width="wrap_content"
-                        android:layout_height="36dp"
-                        android:insetTop="0dp"
-                        android:insetBottom="0dp"
+                        android:layout_height="wrap_content"
+                        android:minHeight="48dp"
                         android:minWidth="0dp"
                         android:paddingHorizontal="12dp"
                         android:text="@string/action_refresh"
@@ -428,7 +427,11 @@
                         android:layout_width="0dp"
                         android:layout_height="wrap_content"
                         android:layout_weight="1"
-                        android:text="@string/action_start_route" />
+                        android:ellipsize="end"
+                        android:maxLines="1"
+                        android:paddingHorizontal="8dp"
+                        android:text="@string/action_start_route"
+                        android:textSize="13sp" />
 
                     <com.google.android.material.button.MaterialButton
                         android:id="@+id/btnSimNext"
@@ -437,7 +440,11 @@
                         android:layout_height="wrap_content"
                         android:layout_marginStart="8dp"
                         android:layout_weight="1"
-                        android:text="@string/action_next_step" />
+                        android:ellipsize="end"
+                        android:maxLines="1"
+                        android:paddingHorizontal="8dp"
+                        android:text="@string/action_next_step"
+                        android:textSize="13sp" />
 
                     <com.google.android.material.button.MaterialButton
                         android:id="@+id/btnSimReset"
@@ -445,7 +452,10 @@
                         android:layout_width="wrap_content"
                         android:layout_height="wrap_content"
                         android:layout_marginStart="8dp"
-                        android:text="@string/action_reset_idle" />
+                        android:maxLines="1"
+                        android:paddingHorizontal="12dp"
+                        android:text="@string/action_reset_idle"
+                        android:textSize="13sp" />
                 </LinearLayout>
             </LinearLayout>
         </com.google.android.material.card.MaterialCardView>

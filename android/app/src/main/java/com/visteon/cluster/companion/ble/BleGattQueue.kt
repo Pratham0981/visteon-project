@@ -8,6 +8,7 @@ import android.bluetooth.BluetoothStatusCodes
 import android.os.Build
 import android.os.Handler
 import java.util.ArrayDeque
+import java.util.UUID
 
 /**
  * Serializes BluetoothGatt operations so at most one read, write, or CCCD write
@@ -17,10 +18,20 @@ class BleGattQueue(
     private val handler: Handler,
     private val onLog: (String) -> Unit
 ) {
-    sealed class Operation(val coalesceKey: String? = null) {
+    enum class OpKind {
+        READ_CHAR,
+        WRITE_CHAR,
+        WRITE_DESC
+    }
+
+    sealed class Operation(
+        val kind: OpKind,
+        val targetUuid: UUID,
+        val coalesceKey: String? = null
+    ) {
         class ReadCharacteristic(
             val characteristic: BluetoothGattCharacteristic
-        ) : Operation()
+        ) : Operation(OpKind.READ_CHAR, characteristic.uuid)
 
         class WriteCharacteristic(
             val characteristic: BluetoothGattCharacteristic,
@@ -29,18 +40,22 @@ class BleGattQueue(
             coalesceKey: String? = null,
             val label: String = "write",
             val tag: Any? = null
-        ) : Operation(coalesceKey)
+        ) : Operation(OpKind.WRITE_CHAR, characteristic.uuid, coalesceKey)
 
         class WriteDescriptor(
             val descriptor: BluetoothGattDescriptor,
             val payload: ByteArray,
             val label: String = "cccd"
-        ) : Operation()
+        ) : Operation(OpKind.WRITE_DESC, descriptor.characteristic.uuid)
+
+        fun matches(opKind: OpKind, uuid: UUID): Boolean =
+            kind == opKind && targetUuid == uuid
     }
 
     private val pending = ArrayDeque<Operation>()
     private var inFlight: Operation? = null
     private var activeGatt: BluetoothGatt? = null
+    private var lastDispatchStatus: Int? = null
 
     private val timeoutRunnable = Runnable {
         val timedOut = inFlight ?: return@Runnable
@@ -67,12 +82,16 @@ class BleGattQueue(
         drainNext()
     }
 
-    fun onOperationCompleted(): Operation? {
+    fun onOperationCompleted(kind: OpKind, uuid: UUID): Operation? {
+        val current = inFlight
+        if (current == null || !current.matches(kind, uuid)) {
+            onLog("Ignoring unmatched GATT callback ($kind ${uuid.toString().take(8)})")
+            return null
+        }
         handler.removeCallbacks(timeoutRunnable)
-        val completed = inFlight
         inFlight = null
         drainNext()
-        return completed
+        return current
     }
 
     fun clear() {
@@ -102,19 +121,22 @@ class BleGattQueue(
         if (!dispatched) {
             handler.removeCallbacks(timeoutRunnable)
             inFlight = null
-            onLog("Failed to start GATT ${describe(next)}")
+            val statusSuffix = lastDispatchStatus?.let { " (status=$it)" } ?: ""
+            onLog("Failed to start GATT ${describe(next)}$statusSuffix")
             drainNext()
         }
     }
 
     @SuppressLint("MissingPermission")
     private fun dispatchOperation(gatt: BluetoothGatt, op: Operation): Boolean {
+        lastDispatchStatus = null
         return when (op) {
             is Operation.ReadCharacteristic -> gatt.readCharacteristic(op.characteristic)
 
             is Operation.WriteCharacteristic -> {
                 if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
                     val status = gatt.writeCharacteristic(op.characteristic, op.payload, op.writeType)
+                    lastDispatchStatus = status
                     status == BluetoothStatusCodes.SUCCESS
                 } else {
                     @Suppress("DEPRECATION")
@@ -128,6 +150,7 @@ class BleGattQueue(
             is Operation.WriteDescriptor -> {
                 if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
                     val status = gatt.writeDescriptor(op.descriptor, op.payload)
+                    lastDispatchStatus = status
                     status == BluetoothStatusCodes.SUCCESS
                 } else {
                     @Suppress("DEPRECATION")

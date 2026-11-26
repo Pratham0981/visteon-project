@@ -5,11 +5,19 @@
 #include <cstdio>
 #include <freertos/FreeRTOS.h>
 #include <freertos/queue.h>
+#include <freertos/task.h>
 
 #include "ble_config.h"
 
 namespace ble_nav {
 namespace {
+
+constexpr size_t kMaxSubscribedPeers = 8;
+
+struct SubPeerList {
+    uint16_t handles[kMaxSubscribedPeers]{};
+    uint8_t count{0};
+};
 
 NimBLEServer* g_server = nullptr;
 NimBLECharacteristic* g_telemetryChar = nullptr;
@@ -24,11 +32,51 @@ std::atomic<uint32_t> g_rxValidCount{0};
 std::atomic<uint32_t> g_rxErrorCount{0};
 uint32_t g_txNotifyCount = 0;
 
+portMUX_TYPE g_subMux = portMUX_INITIALIZER_UNLOCKED;
+SubPeerList g_telemetrySubs{};
+SubPeerList g_battSubs{};
+
 telemetry_proto::TelemetryState g_currentTelemetry{};
 telemetry_proto::TelemetryState g_lastNotified{};
 uint32_t g_lastNotifyMs = 0;
 bool g_hasNotified = false;
 bool g_hasPendingNotify = false;
+
+void setPeerSubscribedLocked(SubPeerList& list, uint16_t handle, bool enabled) {
+    for (uint8_t i = 0; i < list.count; ++i) {
+        if (list.handles[i] == handle) {
+            if (!enabled) {
+                list.handles[i] = list.handles[list.count - 1];
+                --list.count;
+            }
+            return;
+        }
+    }
+    if (enabled && list.count < kMaxSubscribedPeers) {
+        list.handles[list.count++] = handle;
+    }
+}
+
+void removePeerFromAllSubs(uint16_t handle) {
+    taskENTER_CRITICAL(&g_subMux);
+    setPeerSubscribedLocked(g_telemetrySubs, handle, false);
+    setPeerSubscribedLocked(g_battSubs, handle, false);
+    taskEXIT_CRITICAL(&g_subMux);
+}
+
+void snapshotSubscriptions(SubPeerList& outTel, SubPeerList& outBatt) {
+    taskENTER_CRITICAL(&g_subMux);
+    outTel = g_telemetrySubs;
+    outBatt = g_battSubs;
+    taskEXIT_CRITICAL(&g_subMux);
+}
+
+bool hasAnySubscribers() {
+    taskENTER_CRITICAL(&g_subMux);
+    const bool active = (g_telemetrySubs.count > 0 || g_battSubs.count > 0);
+    taskEXIT_CRITICAL(&g_subMux);
+    return active;
+}
 
 void pushLinkEvent(LinkEventType type, const NimBLEConnInfo& connInfo, int reason = 0) {
     if (g_linkQueue == nullptr) {
@@ -52,6 +100,7 @@ class ClusterServerCallbacks : public NimBLEServerCallbacks {
 
     void onDisconnect(NimBLEServer* pServer, NimBLEConnInfo& connInfo, int reason) override {
         (void)pServer;
+        removePeerFromAllSubs(connInfo.getConnHandle());
         pushLinkEvent(LinkEventType::DISCONNECTED, connInfo, reason);
         NimBLEDevice::startAdvertising();
     }
@@ -93,13 +142,20 @@ class TelemetryCharCallbacks : public NimBLECharacteristicCallbacks {
     void onSubscribe(NimBLECharacteristic* pCharacteristic,
                      NimBLEConnInfo& connInfo,
                      uint16_t subValue) override {
+        const bool notifyEnabled = (subValue & 0x01U) != 0;
+        const bool isBattery = (pCharacteristic == g_battLevelChar);
+        taskENTER_CRITICAL(&g_subMux);
+        setPeerSubscribedLocked(isBattery ? g_battSubs : g_telemetrySubs,
+                                connInfo.getConnHandle(),
+                                notifyEnabled);
+        taskEXIT_CRITICAL(&g_subMux);
+
         if (g_subQueue == nullptr) {
             return;
         }
         SubscribeEvent evt{};
-        evt.target = (pCharacteristic == g_battLevelChar)
-                         ? TelemetryCharId::BATTERY_LEVEL
-                         : TelemetryCharId::CLUSTER_TELEMETRY;
+        evt.target = isBattery ? TelemetryCharId::BATTERY_LEVEL
+                               : TelemetryCharId::CLUSTER_TELEMETRY;
         evt.handle = connInfo.getConnHandle();
         evt.sub_value = subValue;
         xQueueSend(g_subQueue, &evt, 0);
@@ -129,17 +185,41 @@ TelemetryNotifyStatus flushTelemetryNotify(uint32_t nowMs) {
         return status;
     }
 
-    if (connectedCount() > 0) {
-        if (g_telemetryChar != nullptr && g_telemetryChar->notify()) {
-            status.notified_telemetry = true;
-            ++g_txNotifyCount;
-        }
+    if (connectedCount() == 0) {
+        g_lastNotified = g_currentTelemetry;
+        g_hasPendingNotify = false;
+        return status;
+    }
 
-        if (g_currentTelemetry.batt_pct != g_lastNotified.batt_pct &&
-            g_battLevelChar != nullptr &&
-            g_battLevelChar->notify()) {
-            status.notified_battery = true;
-            ++g_txNotifyCount;
+    SubPeerList telSubs{};
+    SubPeerList battSubs{};
+    snapshotSubscriptions(telSubs, battSubs);
+    if (telSubs.count == 0 && battSubs.count == 0) {
+        // Keep pending until a connected peer subscribes to CCCD or disconnects.
+        g_hasPendingNotify = true;
+        return status;
+    }
+
+    if (telSubs.count > 0 && g_telemetryChar != nullptr) {
+        uint8_t frame[telemetry_proto::kFrameSize]{};
+        const size_t len = telemetry_proto::encode(g_currentTelemetry, frame, sizeof(frame));
+        for (uint8_t i = 0; i < telSubs.count; ++i) {
+            if (g_telemetryChar->notify(frame, len, telSubs.handles[i])) {
+                status.notified_telemetry = true;
+                ++g_txNotifyCount;
+            }
+        }
+    }
+
+    if (g_currentTelemetry.batt_pct != g_lastNotified.batt_pct &&
+        battSubs.count > 0 &&
+        g_battLevelChar != nullptr) {
+        const uint8_t battPct = telemetry_proto::clampPercent(g_currentTelemetry.batt_pct);
+        for (uint8_t i = 0; i < battSubs.count; ++i) {
+            if (g_battLevelChar->notify(&battPct, 1, battSubs.handles[i])) {
+                status.notified_battery = true;
+                ++g_txNotifyCount;
+            }
         }
     }
 
@@ -159,6 +239,10 @@ bool init(const telemetry_proto::TelemetryState& initialTelemetry) {
     g_subQueue = xQueueCreate(8, sizeof(SubscribeEvent));
     if (g_navQueue == nullptr || g_errQueue == nullptr ||
         g_linkQueue == nullptr || g_subQueue == nullptr) {
+        if (g_navQueue != nullptr) { vQueueDelete(g_navQueue); g_navQueue = nullptr; }
+        if (g_errQueue != nullptr) { vQueueDelete(g_errQueue); g_errQueue = nullptr; }
+        if (g_linkQueue != nullptr) { vQueueDelete(g_linkQueue); g_linkQueue = nullptr; }
+        if (g_subQueue != nullptr) { vQueueDelete(g_subQueue); g_subQueue = nullptr; }
         return false;
     }
 
@@ -303,6 +387,11 @@ TelemetryNotifyStatus updateTelemetry(const telemetry_proto::TelemetryState& nex
     if (connectedCount() == 0) {
         g_lastNotified = g_currentTelemetry;
         g_hasPendingNotify = false;
+        return status;
+    }
+
+    if (!hasAnySubscribers()) {
+        g_hasPendingNotify = true;
         return status;
     }
 
