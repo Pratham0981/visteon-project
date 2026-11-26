@@ -46,6 +46,7 @@ dependencies {
     implementation("androidx.appcompat:appcompat:1.7.0")
     implementation("com.google.android.material:material:1.12.0")
     implementation("androidx.lifecycle:lifecycle-runtime-ktx:2.8.7")
+    implementation("net.osmand:android-aidl-lib:5.5")
 
     testImplementation("junit:junit:4.13.2")
 }

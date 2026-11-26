@@ -32,6 +32,19 @@
         android:name="android.hardware.bluetooth_le"
         android:required="true" />
 
+    <!-- Android 11+ (API 30+) package visibility for OsmAnd AIDL IPC -->
+    <queries>
+        <package android:name="net.osmand.plus" />
+        <package android:name="net.osmand" />
+        <package android:name="net.osmand.dev" />
+        <intent>
+            <action android:name="net.osmand.aidl.OsmandAidlServiceV2" />
+        </intent>
+        <intent>
+            <action android:name="net.osmand.aidl.REQUEST_PERMISSIONS" />
+        </intent>
+    </queries>
+
     <application
         android:allowBackup="false"
         android:icon="@drawable/ic_cluster_link"

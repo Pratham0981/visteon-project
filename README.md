@@ -1,13 +1,13 @@
 # Instrument Cluster — BLE Firmware Workspace
 
-Bench development workspace for the BLE subsystem (`FR-3`, `FR-4`, and BLE/phone side of `FR-5`/`FR-6`) of the digital instrument cluster (target: Waveshare `ESP32-S3-Touch-LCD-5` + `7Semi ADS1115`). Target 5-inch RGB display rendering (`FR-1`), real `ADS1115` I2C telemetry (`FR-2`), Step 4B OsmAnd AIDL live navigation, and final §5 project report deliverables are pending full integration.
+Bench development workspace for the BLE subsystem (`FR-3`, `FR-4`, and BLE/phone side of `FR-5`/`FR-6`) of the digital instrument cluster (target: Waveshare `ESP32-S3-Touch-LCD-5` + `7Semi ADS1115`). Target 5-inch RGB display rendering (`FR-1`), real `ADS1115` I2C telemetry (`FR-2`), and final §5 project report deliverables are pending full target-board integration.
 
 ## Folder Structure
 
 - `docs/` — Project requirements ([requirements.md](docs/requirements.md)), BLE research ([nav_ble_research.md](docs/nav_ble_research.md)), and engineering work log ([WORK_LOG.md](docs/WORK_LOG.md))
 - `include/` — BLE configuration and protocol headers
 - `src/` — Firmware source (`main.cpp`, `ble_nav_service.cpp`, `nav_protocol.cpp`, `telemetry_protocol.cpp`)
-- `android/` — Android BLE Companion App (Kotlin, `connectedDevice` foreground service, deterministic route simulator, live telemetry UI)
+- `android/` — Android BLE Companion App (Kotlin, `connectedDevice` foreground service, deterministic route simulator, OsmAnd V2 AIDL live navigation, live telemetry UI)
 - `platformio.ini` — PlatformIO environments (`bench_esp32s3` for testing, `target_esp32s3_lcd5` for target board)
 
 ## Common Commands

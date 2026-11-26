@@ -17,6 +17,17 @@ dependencyResolutionManagement {
     repositories {
         google()
         mavenCentral()
+        ivy {
+            name = "OsmAndBinariesIvy"
+            url = uri("https://builder.osmand.net")
+            patternLayout {
+                ivy("ivy/[organisation]/[module]/[revision]/ivy-[revision].xml")
+                artifact("ivy/[organisation]/[module]/[revision]/[artifact]-[revision](-[classifier]).[ext]")
+            }
+            content {
+                includeGroup("net.osmand")
+            }
+        }
     }
 }
 

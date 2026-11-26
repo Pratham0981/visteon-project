@@ -173,3 +173,29 @@ Verify the ESP32-S3 bench board boots, initializes `NimBLE`, advertises cleanly 
 - **Android Gradle (`./gradlew lintDebug testDebugUnitTest assembleDebug --no-daemon --rerun-tasks`):** `BUILD SUCCESSFUL` (`lintDebug`: `0 errors`, `60 warnings`; unit tests: `14` passed, `0` failed, `0` skipped; `app-debug.apk`: `5.5M`).
 - **Live Hardware OTA (`/dev/ttyACM0` + Android 16 `I2404`):**
   - Verified serial CLI validation (`batt 50 99`, `status foo`, `>63`-char command rejection) and full BLE lifecycle (`MTU 256`, immediate foreground notification `active_notification=True`, 6-leg Demo Route + `Next Step` + `Reset Idle` `rx_ok=18 rx_err=0`, telemetry sweep + 150 ms `batt 60`/`65` `queued(<=1Hz)` → `Flushed` `tx_ntf=14` / phone `RX: 8`, clean disconnect `reason=0x213` restoring `adv=yes` and clearing UI telemetry + `startRequested=false`).
+
+---
+
+## Step 4B — OsmAnd AIDL Live Navigation Provider (2026-11-26)
+
+### Goal & Design Decisions
+- **OsmAnd V2 AIDL Integration (`net.osmand:android-aidl-lib:5.5`):**
+  - Added OsmAnd's Ivy repository (`https://builder.osmand.net`) in `android/settings.gradle.kts`, `net.osmand:android-aidl-lib:5.5` in `android/app/build.gradle.kts`, and `<queries>` entries in `AndroidManifest.xml` for `net.osmand.plus` (F-Droid `OsmAnd~` / OsmAnd+), `net.osmand` (Play Store), `net.osmand.dev`, `net.osmand.aidl.OsmandAidlServiceV2`, and `net.osmand.aidl.REQUEST_PERMISSIONS`.
+  - Verified `IOsmAndAidlInterface.Stub` transaction IDs 1–99 match between `5.4` and `5.5`.
+  - Combined `registerForNavigationUpdates()` push callbacks (`ADirectionInfo`: `distanceTo`, `turnType`, `isLeftSide`) with 1 Hz `getAppInfo()` polling (`AppInfoParams`: `leftTime`, `leftDistance`, `turnInfo` bundle keys `next_turn_type`, `next_turn_distance`, `next_turn_name`, `current_turn_name`) on a dedicated `HandlerThread("OsmAndAidlIpc")` so Binder IPC never blocks the UI thread.
+  - Handled OsmAnd `<= 5.4.x` (`OsmAnd~ 5.4.10`, which lacks OsmAnd 5.5's `AidlPermissionRequestActivity`) cleanly by probing `resolveActivity` first and falling back to launching OsmAnd (`Menu › Plugins`) with automatic reconnect on return.
+- **TDD Seams & Source Coordination (`com.visteon.cluster.companion.nav`):**
+  - `OsmAndTurnMapper.kt`: Maps OsmAnd string turn codes (`C`, `TL`, `TSLL`, `TSHL`, `TR`, `TSLR`, `TSHR`, `KL`, `KR`, `TU`, `TRU`, `RNDB<n>`, `RNLB<n>`, `OFFR`) and integer fallbacks (`1..14`) to `NavFrame`, converts `leftTime` → `etaMin` (ceil min) and `leftDistance` → `remDist100m` (`0.1 km` units), preserves final-leg `ARRIVE`, and maps route completion inside `150 m` to `ARRIVED`.
+  - `NavSourceCoordinator.kt`: Arbitrates exclusively between `DemoRouteSimulator` (`DEMO`) and OsmAnd (`OSMAND`), pauses demo ticks when switching to `OSMAND`, deduplicates identical OsmAnd frames, keeps `ARRIVED` sticky across idle polls until reset/next route, and maintains a monotonic `0..255` `seq`.
+  - Updated `ClusterBleService.kt`, `MainActivity.kt`, `activity_main.xml`, and `strings.xml` with a `Demo | OsmAnd` toggle, OsmAnd status/action row, and automatic BLE sync on `ConnectionState.READY`.
+
+### Build, Lint, Unit Test & Live OTA Verification
+- **Android Gradle (`./gradlew lintDebug testDebugUnitTest assembleDebug --no-daemon`):** `BUILD SUCCESSFUL`
+  - `lintDebug`: `0 errors`, `53 warnings`.
+  - Unit tests: `20` passed, `0` failed, `0` skipped (`NavSourceCoordinatorTest`: 3, `OsmAndTurnMapperTest`: 3, `NavProtocolTest`: 7, `TelemetryProtocolTest`: 4, `DemoRouteSimulatorTest`: 3).
+  - Debug APK: `android/app/build/outputs/apk/debug/app-debug.apk` (`6.5M`).
+- **Live Phone + OsmAnd~ + Bench ESP32-S3 Verification (`I2404`, Android 16 + `OsmAnd~ 5.4.10` `net.osmand.plus` + `/dev/ttyACM0`):**
+  - Authorized `Cluster BLE Companion` in `OsmAnd~` (`enabled: true` in `OsmandAidlService` logs), confirmed 1 Hz `getAppInfo()` polling and `OSMAND IDLE` readiness.
+  - Ran a simulated navigation route in `OsmAnd~` while `OsmAnd~` stayed in the foreground (`net.osmand.plus/.activities.MapActivity`) and `Cluster BLE Companion` streamed in the background via its `connectedDevice` foreground service (`id=401`):
+    - Verified live turn frames on `/dev/ttyACM0` (`rx_ok=91 rx_err=0`): `[NAV] seq=63..67 | status=NAVIGATING | maneuver=LEFT | dist=425..366 m | eta=1 min | rem=0.5..0.4 km | street="SH73 Sir M Vishweshwarayya Marg"` advancing onto `[NAV] seq=81 | status=NAVIGATING | maneuver=STRAIGHT | dist=25 m | eta=0 min | rem=0.0 km`.
+    - Verified simultaneous bidirectional telemetry over the active OsmAnd BLE link (`preset low` → `batt=18%/11324mV`, `fuel=14%/1060mV`, `flags=0x07 [LOW_BATT|LOW_FUEL|SIM]`, `tx_ntf=2` → `preset ok` `85%/72%`).

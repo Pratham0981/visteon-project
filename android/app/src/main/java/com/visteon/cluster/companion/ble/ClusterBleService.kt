@@ -15,8 +15,11 @@ import android.os.Looper
 import androidx.core.app.NotificationCompat
 import com.visteon.cluster.companion.MainActivity
 import com.visteon.cluster.companion.R
-import com.visteon.cluster.companion.sim.DemoRouteSimulator
-import com.visteon.cluster.companion.sim.SimulatorSnapshot
+import com.visteon.cluster.companion.nav.NavSourceCoordinator
+import com.visteon.cluster.companion.nav.NavSourceMode
+import com.visteon.cluster.companion.nav.NavUiSnapshot
+import com.visteon.cluster.companion.nav.OsmAndAidlClient
+import com.visteon.cluster.companion.protocol.NavStatus
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
@@ -37,27 +40,28 @@ class ClusterBleService : Service() {
     private val simHandler = Handler(Looper.getMainLooper())
 
     private lateinit var bleManager: ClusterBleManager
-    private val simulator = DemoRouteSimulator()
-    private val _simState = MutableStateFlow(simulator.snapshot())
+    private lateinit var osmAndClient: OsmAndAidlClient
+    private val navCoordinator = NavSourceCoordinator()
+    private val _navState = MutableStateFlow(navCoordinator.snapshot())
 
     private var isForegroundActive = false
     private var hasActiveBleSession = false
     private var lastNotificationBody: String? = null
+    private var lastConnectionState = ConnectionState.DISCONNECTED
 
     val bleState: StateFlow<ClusterBleUiState> get() = bleManager.state
-    val simState: StateFlow<SimulatorSnapshot> get() = _simState.asStateFlow()
+    val navState: StateFlow<NavUiSnapshot> get() = _navState.asStateFlow()
 
     private val simTickRunnable = object : Runnable {
         override fun run() {
-            val next = simulator.tick()
-            if (next != null) {
-                _simState.value = next
-                bleManager.sendNavFrame(next.frame)
-                if (next.isRunning) {
-                    simHandler.postDelayed(this, SIM_TICK_INTERVAL_MS)
-                }
-            } else {
-                _simState.value = simulator.snapshot()
+            val frame = navCoordinator.tickDemo()
+            val snap = navCoordinator.snapshot()
+            _navState.value = snap
+            if (frame != null) {
+                bleManager.sendNavFrame(frame)
+            }
+            if (snap.sourceMode == NavSourceMode.DEMO && snap.isSimRunning) {
+                simHandler.postDelayed(this, SIM_TICK_INTERVAL_MS)
             }
         }
     }
@@ -66,16 +70,44 @@ class ClusterBleService : Service() {
         super.onCreate()
         ensureNotificationChannel()
         bleManager = ClusterBleManager(this)
+        osmAndClient = OsmAndAidlClient(
+            context = this,
+            onState = { status, pkg, message ->
+                val frame = navCoordinator.onOsmAndStateChanged(status, pkg, message)
+                _navState.value = navCoordinator.snapshot()
+                if (frame != null) {
+                    bleManager.sendNavFrame(frame)
+                }
+            },
+            onSample = { sample ->
+                val frame = navCoordinator.onOsmAndSample(sample)
+                _navState.value = navCoordinator.snapshot()
+                if (frame != null) {
+                    bleManager.sendNavFrame(frame)
+                }
+            }
+        )
 
         serviceScope.launch {
             bleManager.state.collect { state ->
+                val becameReady = lastConnectionState != ConnectionState.READY &&
+                    state.connectionState == ConnectionState.READY
+                lastConnectionState = state.connectionState
+
+                if (becameReady) {
+                    val currentFrame = navCoordinator.snapshot().frame
+                    if (currentFrame.status != NavStatus.IDLE) {
+                        bleManager.sendNavFrame(currentFrame)
+                    }
+                }
+
                 if (state.connectionState != ConnectionState.DISCONNECTED) {
                     hasActiveBleSession = true
                     if (isForegroundActive) {
                         updateNotification(state)
                     }
                 } else {
-                    if (simulator.isRunning) {
+                    if (navCoordinator.snapshot().isSimRunning) {
                         pauseDemoRoute()
                     }
                     if (hasActiveBleSession) {
@@ -112,6 +144,7 @@ class ClusterBleService : Service() {
 
     override fun onDestroy() {
         simHandler.removeCallbacks(simTickRunnable)
+        osmAndClient.shutdown()
         bleManager.shutdown()
         serviceScope.cancel()
         super.onDestroy()
@@ -131,36 +164,78 @@ class ClusterBleService : Service() {
         bleManager.requestTelemetryRefresh()
     }
 
-    fun startOrResumeDemoRoute() {
-        val snap = simulator.startOrResume()
-        _simState.value = snap
-        bleManager.sendNavFrame(snap.frame)
+    fun selectNavSource(mode: NavSourceMode) {
+        if (mode == navCoordinator.snapshot().sourceMode) return
         simHandler.removeCallbacks(simTickRunnable)
-        if (snap.isRunning) {
+        val frame = navCoordinator.selectSource(mode)
+        _navState.value = navCoordinator.snapshot()
+        if (frame != null) {
+            bleManager.sendNavFrame(frame)
+        }
+        if (mode == NavSourceMode.OSMAND) {
+            osmAndClient.connect()
+        } else {
+            osmAndClient.disconnect()
+        }
+    }
+
+    fun reconnectOsmAnd() {
+        if (navCoordinator.snapshot().sourceMode == NavSourceMode.OSMAND) {
+            osmAndClient.connect()
+        }
+    }
+
+    fun buildOsmAndPermissionIntent(): Intent? = osmAndClient.buildPermissionIntent()
+
+    fun buildOsmAndLaunchIntent(): Intent? = osmAndClient.buildLaunchAppIntent()
+
+    fun resetOsmAndToIdle() {
+        val frame = navCoordinator.resetOsmAndToIdle()
+        _navState.value = navCoordinator.snapshot()
+        if (frame != null) {
+            bleManager.sendNavFrame(frame)
+        }
+    }
+
+    fun startOrResumeDemoRoute() {
+        val frame = navCoordinator.startOrResumeDemo()
+        val snap = navCoordinator.snapshot()
+        _navState.value = snap
+        if (frame != null) {
+            bleManager.sendNavFrame(frame)
+        }
+        simHandler.removeCallbacks(simTickRunnable)
+        if (snap.isSimRunning) {
             simHandler.postDelayed(simTickRunnable, SIM_TICK_INTERVAL_MS)
         }
     }
 
     fun pauseDemoRoute() {
         simHandler.removeCallbacks(simTickRunnable)
-        _simState.value = simulator.pause()
+        navCoordinator.pauseDemo()
+        _navState.value = navCoordinator.snapshot()
     }
 
     fun nextDemoStep() {
         simHandler.removeCallbacks(simTickRunnable)
-        val snap = simulator.nextStep()
-        _simState.value = snap
-        bleManager.sendNavFrame(snap.frame)
-        if (snap.isRunning) {
+        val frame = navCoordinator.nextDemoStep()
+        val snap = navCoordinator.snapshot()
+        _navState.value = snap
+        if (frame != null) {
+            bleManager.sendNavFrame(frame)
+        }
+        if (snap.isSimRunning) {
             simHandler.postDelayed(simTickRunnable, SIM_TICK_INTERVAL_MS)
         }
     }
 
     fun resetDemoRouteToIdle() {
         simHandler.removeCallbacks(simTickRunnable)
-        val snap = simulator.resetToIdle()
-        _simState.value = snap
-        bleManager.sendNavFrame(snap.frame)
+        val frame = navCoordinator.resetDemoToIdle()
+        _navState.value = navCoordinator.snapshot()
+        if (frame != null) {
+            bleManager.sendNavFrame(frame)
+        }
     }
 
     private fun promoteToForegroundIfPermitted() {

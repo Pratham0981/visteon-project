@@ -12,4 +12,10 @@
     <string name="action_next_step">Next Step</string>
     <string name="action_reset_idle">Reset Idle</string>
     <string name="action_grant_permissions">Grant Permissions</string>
+    <string name="nav_card_title">Turn-by-Turn Navigation</string>
+    <string name="source_demo">Demo</string>
+    <string name="source_osmand">OsmAnd</string>
+    <string name="action_authorize_osmand">Authorize OsmAnd</string>
+    <string name="action_reconnect_osmand">Reconnect OsmAnd</string>
+    <string name="osmand_status_default">OsmAnd not connected.</string>
 </resources>

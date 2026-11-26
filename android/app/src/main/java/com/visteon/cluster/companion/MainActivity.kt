@@ -1,6 +1,7 @@
 package com.visteon.cluster.companion
 
 import android.bluetooth.BluetoothAdapter
+import android.content.ActivityNotFoundException
 import android.content.ComponentName
 import android.content.Context
 import android.content.Intent
@@ -19,9 +20,11 @@ import com.visteon.cluster.companion.ble.ClusterBleService
 import com.visteon.cluster.companion.ble.ClusterBleUiState
 import com.visteon.cluster.companion.ble.ConnectionState
 import com.visteon.cluster.companion.databinding.ActivityMainBinding
+import com.visteon.cluster.companion.nav.NavSourceMode
+import com.visteon.cluster.companion.nav.NavUiSnapshot
+import com.visteon.cluster.companion.nav.OsmAndLinkStatus
 import com.visteon.cluster.companion.protocol.NavManeuver
 import com.visteon.cluster.companion.protocol.NavStatus
-import com.visteon.cluster.companion.sim.SimulatorSnapshot
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.launch
 import java.text.SimpleDateFormat
@@ -61,12 +64,23 @@ class MainActivity : AppCompatActivity() {
             }
         }
 
+    private val osmAndPermissionLauncher =
+        registerForActivityResult(ActivityResultContracts.StartActivityForResult()) {
+            bleService?.reconnectOsmAnd()
+        }
+
     private val serviceConnection = object : ServiceConnection {
         override fun onServiceConnected(name: ComponentName?, service: IBinder?) {
             val localBinder = service as? ClusterBleService.LocalBinder ?: return
-            bleService = localBinder.getService()
+            val boundService = localBinder.getService()
+            bleService = boundService
             observeServiceFlows()
             refreshReadinessBanner()
+            if (boundService.navState.value.sourceMode == NavSourceMode.OSMAND &&
+                boundService.navState.value.osmAndStatus == OsmAndLinkStatus.PERMISSION_REQUIRED
+            ) {
+                boundService.reconnectOsmAnd()
+            }
         }
 
         override fun onServiceDisconnected(name: ComponentName?) {
@@ -133,9 +147,21 @@ class MainActivity : AppCompatActivity() {
             bleService?.refreshTelemetry()
         }
 
+        binding.toggleNavSource.addOnButtonCheckedListener { _, checkedId, isChecked ->
+            if (!isChecked) return@addOnButtonCheckedListener
+            val mode = when (checkedId) {
+                R.id.btnSourceOsmAnd -> NavSourceMode.OSMAND
+                else -> NavSourceMode.DEMO
+            }
+            val service = bleService ?: return@addOnButtonCheckedListener
+            if (service.navState.value.sourceMode != mode) {
+                service.selectNavSource(mode)
+            }
+        }
+
         binding.btnSimStartPause.setOnClickListener {
             val service = bleService ?: return@setOnClickListener
-            if (service.simState.value.isRunning) {
+            if (service.navState.value.isSimRunning) {
                 service.pauseDemoRoute()
             } else {
                 service.startOrResumeDemoRoute()
@@ -148,6 +174,36 @@ class MainActivity : AppCompatActivity() {
 
         binding.btnSimReset.setOnClickListener {
             bleService?.resetDemoRouteToIdle()
+        }
+
+        binding.btnOsmAndAction.setOnClickListener {
+            val service = bleService ?: return@setOnClickListener
+            val nav = service.navState.value
+            if (nav.osmAndStatus == OsmAndLinkStatus.PERMISSION_REQUIRED) {
+                val permIntent = service.buildOsmAndPermissionIntent()
+                if (permIntent != null) {
+                    try {
+                        osmAndPermissionLauncher.launch(permIntent)
+                        return@setOnClickListener
+                    } catch (_: ActivityNotFoundException) {
+                        // Fall through to launch OsmAnd below.
+                    }
+                }
+                val launchIntent = service.buildOsmAndLaunchIntent()
+                if (launchIntent != null) {
+                    try {
+                        startActivity(launchIntent)
+                        return@setOnClickListener
+                    } catch (_: ActivityNotFoundException) {
+                        // Fall through to reconnect below.
+                    }
+                }
+            }
+            service.reconnectOsmAnd()
+        }
+
+        binding.btnOsmAndReset.setOnClickListener {
+            bleService?.resetOsmAndToIdle()
         }
     }
 
@@ -189,7 +245,7 @@ class MainActivity : AppCompatActivity() {
                     service.bleState.collect { renderBleState(it) }
                 }
                 launch {
-                    service.simState.collect { renderSimulatorState(it) }
+                    service.navState.collect { renderNavState(it) }
                 }
             }
         }
@@ -314,8 +370,21 @@ class MainActivity : AppCompatActivity() {
         refreshReadinessBanner()
     }
 
-    private fun renderSimulatorState(sim: SimulatorSnapshot) {
-        val frame = sim.frame
+    private fun renderNavState(nav: NavUiSnapshot) {
+        val targetToggleId = if (nav.sourceMode == NavSourceMode.OSMAND) {
+            R.id.btnSourceOsmAnd
+        } else {
+            R.id.btnSourceDemo
+        }
+        if (binding.toggleNavSource.checkedButtonId != targetToggleId) {
+            binding.toggleNavSource.check(targetToggleId)
+        }
+
+        val isDemo = nav.sourceMode == NavSourceMode.DEMO
+        binding.layoutDemoControls.visibility = if (isDemo) View.VISIBLE else View.GONE
+        binding.layoutOsmAndControls.visibility = if (isDemo) View.GONE else View.VISIBLE
+
+        val frame = nav.frame
         binding.viewManeuverIcon.setManeuver(frame.maneuver, frame.roundaboutExit)
 
         binding.tvNavStatusBadge.text = frame.status.label
@@ -324,8 +393,8 @@ class MainActivity : AppCompatActivity() {
                 this,
                 when (frame.status) {
                     NavStatus.NAVIGATING -> R.color.accent_green
-                    NavStatus.ARRIVED -> R.color.accent_amber
-                    else -> R.color.accent_cyan
+                    NavStatus.REROUTING, NavStatus.ARRIVED -> R.color.accent_amber
+                    NavStatus.IDLE -> R.color.accent_cyan
                 }
             )
         )
@@ -341,20 +410,33 @@ class MainActivity : AppCompatActivity() {
         } else {
             frame.maneuver.label
         }
-        binding.tvNavManeuverStreet.text = if (frame.street.isNotBlank()) {
-            "$maneuverTitle • ${frame.street}"
-        } else {
-            maneuverTitle
+        binding.tvNavManeuverStreet.text = when {
+            frame.status == NavStatus.IDLE && !isDemo -> nav.statusMessage
+            frame.status == NavStatus.IDLE -> "Waiting to start demo route"
+            frame.status == NavStatus.REROUTING && frame.street.isNotBlank() -> "REROUTING • ${frame.street}"
+            frame.status == NavStatus.REROUTING -> "REROUTING"
+            frame.street.isNotBlank() -> "$maneuverTitle • ${frame.street}"
+            else -> maneuverTitle
         }
 
         val remKm = String.format(Locale.US, "%.1f km", frame.remDist100m / 10.0)
-        binding.tvNavEta.text =
-            "ETA ${frame.etaMin} min • $remKm • leg ${sim.legIndex + 1}/${sim.totalLegs} • seq=${frame.seq}"
+        binding.tvNavEta.text = if (isDemo) {
+            "ETA ${frame.etaMin} min • $remKm • leg ${nav.legIndex + 1}/${nav.totalLegs} • seq=${frame.seq}"
+        } else {
+            "ETA ${frame.etaMin} min • $remKm • ${nav.osmAndStatus.label} • seq=${frame.seq}"
+        }
 
         binding.btnSimStartPause.text = when {
-            sim.isRunning -> getString(R.string.action_pause_route)
+            nav.isSimRunning -> getString(R.string.action_pause_route)
             frame.status == NavStatus.NAVIGATING -> getString(R.string.action_resume_route)
             else -> getString(R.string.action_start_route)
+        }
+
+        binding.tvOsmAndStatus.text = nav.statusMessage
+        binding.btnOsmAndAction.text = if (nav.osmAndStatus == OsmAndLinkStatus.PERMISSION_REQUIRED) {
+            getString(R.string.action_authorize_osmand)
+        } else {
+            getString(R.string.action_reconnect_osmand)
         }
     }
 

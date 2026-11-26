@@ -96,7 +96,7 @@ Verified directly in `.pio/libdeps/bench_esp32s3/NimBLE-Arduino/src/`:
 2. **Android Companion App — Primary Demo Path (Deterministic Built-in Route Simulator + Live OsmAnd AIDL):**
    - Build a clean Kotlin BLE client (`ForegroundService` with `connectedDevice`, serialized write queue on `onCharacteristicWrite`, `WRITE_TYPE_DEFAULT`).
    - Include a **Built-in Deterministic Route Simulator** (implemented in `DemoRouteSimulator.kt`: *Start Route/Pause/Resume*, *Next Step*, *Reset Idle* — cycling 6 legs across `STRAIGHT`, `RIGHT`, `ROUNDABOUT` exit 2, `SHARP_LEFT`, `KEEP_RIGHT`, and `ARRIVE`/`ARRIVED` with live countdown distance & ETA) so judges and teammates can demo anywhere indoors with **zero API keys, zero billing, and zero Android 13–16 sideload blocks**.
-   - Add **Live Navigation via OsmAnd AIDL** (`IOsmAndAidlInterface` / `ADirectionInfo`, planned Step 4B) as the real-map mode (also works with OsmAnd's built-in simulation mode, zero billing/ToS issues).
+   - Add **Live Navigation via OsmAnd AIDL** (`OsmandAidlServiceV2` / `ADirectionInfo` + `AppInfoParams`, implemented & OTA-verified in Step 4B) as the real-map mode (also works with OsmAnd's built-in simulation mode, zero billing/ToS issues).
    - *(Optional fallback only)*: An opt-in `NotificationListenerService` parser for `com.google.android.apps.maps` (`EXTRA_TITLE` / `EXTRA_TEXT` + keyword-mapped direction enum), documented with the Android 13+ *Allow restricted settings* step — never relied upon as the sole demo path.
 
 ### 4.2 Implemented GATT Profile & Packet Schema
@@ -133,7 +133,7 @@ Verified directly in `.pio/libdeps/bench_esp32s3/NimBLE-Arduino/src/`:
 - **Staging plan:**
   1. **Step 2 (Done):** Implement the custom Nav Service + `Nav Frame` (`9f1c...0002`), lock-free `xQueueOverwrite` handoff from Core 0 `onWrite` to Core 1 `loop()`, and verify via **nRF Connect**.
   2. **Step 3 (Done):** Add `0x180F` (`0x2A19`) + `Cluster Telemetry` (`9f1c...0003`) using simulated/serial-triggered values, notifying subscribed peers on any `TelemetryState` change rate-limited to **`<= 1 Hz`** (`0x2A19` notifies only when `batt_pct` changes; once real `7Semi ADS1115` ADC polling is added, add a small mV hysteresis deadband before `updateTelemetry()`), and verify subscriptions (`0x2902`) in **nRF Connect**.
-  3. **Step 4A (Done) / Step 4B (Next):** Pair with the Android Companion App (**Step 4A:** route simulator + telemetry dashboard complete & hardened; **Step 4B:** OsmAnd AIDL live navigation next).
+  3. **Step 4A (Done) / Step 4B (Done):** Paired with the Android Companion App (**Step 4A:** route simulator + telemetry dashboard complete & hardened; **Step 4B:** OsmAnd V2 AIDL live navigation provider integrated & OTA-verified on `OsmAnd~ 5.4.10`).
 
 ---
 
