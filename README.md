@@ -1,6 +1,6 @@
 # Instrument Cluster — BLE Firmware Workspace
 
-Bench development workspace for the BLE subsystem of the digital instrument cluster (target: Waveshare `ESP32-S3-Touch-LCD-5`).
+Bench development workspace for the BLE subsystem (`FR-3`, `FR-4`, and BLE/phone side of `FR-5`/`FR-6`) of the digital instrument cluster (target: Waveshare `ESP32-S3-Touch-LCD-5` + `7Semi ADS1115`). Target 5-inch RGB display rendering (`FR-1`), real `ADS1115` I2C telemetry (`FR-2`), Step 4B OsmAnd AIDL live navigation, and final §5 project report deliverables are pending full integration.
 
 ## Folder Structure
 
@@ -13,7 +13,7 @@ Bench development workspace for the BLE subsystem of the digital instrument clus
 ## Common Commands
 
 ```bash
-# Build for the connected ESP32-S3 bench board
+# Build for the connected ESP32-S3 bench board (or -e target_esp32s3_lcd5)
 pio run
 
 # Build and flash to the connected ESP32-S3
@@ -22,8 +22,8 @@ pio run -t upload
 # Open serial monitor (115200 baud)
 pio device monitor
 
-# Unit-test and build Android companion debug APK
-cd android && ./gradlew testDebugUnitTest assembleDebug
+# Lint, unit-test, and build Android companion debug APK
+cd android && ./gradlew lintDebug testDebugUnitTest assembleDebug
 
 # Install Android debug APK over USB adb
 adb install -r android/app/build/outputs/apk/debug/app-debug.apk

@@ -42,9 +42,14 @@ Touch is not used or required.
 
 The brief asks the team to add features beyond the minimum, using their own creativity.
 
-**Status:** to be defined by the team.
+**Status:** Partially defined and implemented (BLE/phone scope):
+- **Bidirectional Cluster Telemetry (`0x180F`/`0x2A19` + `Cluster Telemetry`):** Streams live battery (`mV`, `%`), fuel (`mV`, `%`), and threshold/source flags (`LOW_BATT <= 20%`, `LOW_FUEL <= 15%`, `SIM`) back to the Android companion app with `<= 1 Hz` rate-limited notifications.
+- **Android Companion Dashboard & Route Simulator:** Provides a `connectedDevice` foreground BLE link, live battery/fuel gauges with warning badges, 17-maneuver icon canvas, and a deterministic 6-leg route simulator for indoor bench demos.
+- **Remaining:** Target-display creative extras to be finalized with the team during full cluster integration.
 
 ## 5. Required Project Documentation
+
+*(Consolidated final report and project photos will be compiled once full target-board integration is complete; intermediate BLE research and bench test logs are tracked in [nav_ble_research.md](nav_ble_research.md) and [WORK_LOG.md](WORK_LOG.md).)*
 
 1. Problem Statement
 2. System Requirements
@@ -59,11 +64,11 @@ The brief asks the team to add features beyond the minimum, using their own crea
 
 | # | Item | Status |
 |---|------|--------|
-| 1 | Hardware platform | Decided: Waveshare `ESP32-S3-Touch-LCD-5` `Rev 1.1` (`800×480`, `ESP32-S3-WROOM-1` `MCN16R8`: 16MB Flash, 8MB PSRAM; touch unused) |
-| 1a | 2 analog inputs for battery and fuel monitoring (FR-2) | Decided: External `7Semi ADS1115` 16-bit 4-Channel I2C ADC connected to onboard `SDA`/`SCL` |
-| 2 | Phone app OS (Android, iOS or both) | Decided: Android only |
-| 3 | How the phone app gets turn-by-turn data (own navigation logic or a third-party maps source) | Not specified in the brief |
+| 1 | Hardware platform | Decided: Waveshare `ESP32-S3-Touch-LCD-5` `Rev 1.1` (`800×480`, `ESP32-S3-WROOM-1` `MCN16R8`: 16MB Flash, 8MB PSRAM; touch unused). Bench BLE verified on `ESP32-S3` N8R8; target LCD integration pending. |
+| 1a | 2 analog inputs for battery and fuel monitoring (FR-2) | Decided: External `7Semi ADS1115` 16-bit 4-Channel I2C ADC connected to onboard `SDA`/`SCL`. Bench-simulated over serial CLI; ADS1115 I2C driver & divider wiring pending. |
+| 2 | Phone app OS (Android, iOS or both) | Decided: Android only (Kotlin companion verified on Android 16 / API 36). |
+| 3 | How the phone app gets turn-by-turn data (own navigation logic or a third-party maps source) | Decided: Deterministic Built-in 6-Leg Route Simulator (implemented & OTA-verified in Step 4A) + OsmAnd AIDL live navigation provider (planned Step 4B; optional Google Maps `NotificationListenerService` fallback documented in [nav_ble_research.md](nav_ble_research.md)). |
 | 4 | Project name | TBD |
 | 5 | Team members | TBD |
-| 6 | Additional features | TBD |
-| 7 | Any challenges with the expectations above, to be reported back as the brief requests | None recorded yet |
+| 6 | Additional features | Partial (BLE/Android): Bidirectional Battery & Fuel Telemetry + Android Companion Dashboard & Route Simulator implemented; target display extras TBD. |
+| 7 | Any challenges with the expectations above, to be reported back as the brief requests | Recorded so far: (1) Standard Bluetooth SIG LNS (`0x1819`) lacks turn maneuver icons, next-turn distance, and street names and uses the wrong GATT direction, and no SIG Fuel Level service exists → required custom 128-bit `Nav Frame` + `Cluster Telemetry` characteristics alongside `0x180F`/`0x2A19`. (2) Android `BluetoothGatt` enforces single-in-flight operation serialization, changed write/read APIs on API 33+, forces 517 B MTU requests on Android 14+, restricts sideloaded `NotificationListenerService` on Android 13+, defers short foreground-service notifications on Android 16 unless marked immediate, and can hold BLE ACL links across background apps like nRF Connect → required serialized `BleGattQueue`, dual API branches, `FOREGROUND_SERVICE_IMMEDIATE`, and simulator/OsmAnd architecture. (3) ESP32-S3 `NimBLE-Arduino v2.5.2` runs `host_task` on Core 0 with a 4 KB stack and a 31 B legacy ADV limit → required Core 0→Core 1 FreeRTOS queue decoupling, `enableScanResponse(true)` before `setName()`, and stack-buffered `notify(..., handle)` tracking `0x2902` subscribers. (4) Official PlatformIO `espressif32` stays on Arduino Core `2.0.17` while Waveshare's `ESP32_Display_Panel` needs `3.0.6+` → required pinning `pioarduino 55.03.313` (Core `3.3.13`, ESP-IDF `5.5.6`). |
