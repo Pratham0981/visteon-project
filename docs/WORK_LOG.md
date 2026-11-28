@@ -229,3 +229,29 @@ Verify the ESP32-S3 bench board boots, initializes `NimBLE`, advertises cleanly 
   - Protocol & integration repro probes: `18/18` in-scope checks passed (`AdversarialInterrogationTest`, excluding dropped legacy `"EXIT2"`) and `probe1..3` + C++ `nav_protocol` cross-checks passed.
 - **Live Phone Check (`I2404`, Android 16 + `OsmAnd~ 5.4.10`):**
   - Verified toggling `OsmAnd`, pressing `KEYCODE_HOME` (`onStop()` unbind/destroy while BLE disconnected), and returning to `MainActivity` preserves `OSMAND IDLE` (`Connected to net.osmand.plus • Start a route in OsmAnd`).
+
+---
+
+## Step 4C — GATT Write Ownership, Telemetry Retry Scheduler & Nav Publication Consolidation (2026-11-28)
+
+### Fixes Applied
+- **Android GATT Queue Write Ownership & Option A Timeout Recovery (`e59095f`):**
+  - Updated `BleGattQueue.kt` with monotonic `sessionId` and operation tokens plus `TimeoutScheduler` / `GattSession` / `WriteOutcome` seams; once a GATT operation hits `4000 ms` (`GATT_OP_TIMEOUT_MS`), the wedged session stops dispatching pending writes, ignores late callbacks from timed-out or prior sessions, and invokes timeout recovery.
+  - Updated `ClusterBleManager.kt` (`BlePlatform` / `GattLinkHandle` seam preserving public API compatibility with `ClusterBleService.kt`) so `lastSentNav` and `txNavAckCount` update solely on `WriteOutcome.Acknowledged` (never on unmatched or failed callbacks), and timeout recovery closes the wedged `BluetoothGatt`, resets the queue, logs recovery, and triggers clean auto-reconnect (`startScanInternal()`, falling back to `DISCONNECTED` and guarded by `MAX_CONSECUTIVE_TIMEOUT_RECOVERIES = 3`).
+  - Added `BleGattQueueTest.kt` (`4` tests) and `ClusterBleManagerTest.kt` (`3` tests) covering frame A timeout with frame B pending, late A callback never acknowledging B, unmatched/failed callback suppression, and Bluetooth-off / loop-guard fallback.
+- **ESP32 Telemetry Notification Retry & Rate-Limit State Machine (`b933ed5`):**
+  - Extracted pending, retry, and `<= 1 Hz` (`1000 ms`) rate-limit logic into a pure C++ `TelemetryScheduler` module (`include/telemetry_scheduler.h`, `src/telemetry_scheduler.cpp`) wired into `src/ble_nav_service.cpp`.
+  - Keeps GATT characteristic values updated immediately on every state change for `READ`, separates `lastAttemptMs_` (enforcing the 1 s retry interval) from `lastAcceptedTel_` / `lastAcceptedBattPct_` (updated only when NimBLE `notify()` returns `true`), and handles `0` peers, `0` subscribers, and `0x2A19`-only unchanged `batt_pct` cases without dropping pending retries.
+  - Added host C++ unit test suite `tests/test_telemetry_scheduler.cpp` (`7` assertions/cases covering failed first `notify()`, steady reading retention, `< 1000 ms` rate-limit enforcement, and `>= 1000 ms` accepted retry).
+- **Consolidated Navigation State Publication (`472640d`):**
+  - Added internal `NavStatePublisher` in `ClusterBleService.kt` with a single `publish()` path for UI `StateFlow` updates and conditional BLE writes, preserving `NavSourceCoordinator` sequence-number and deduplication ownership, pause updates without BLE writes (`sendToBle = false`), and `ConnectionState.READY` single replay preserving original `seq`.
+  - Added `ClusterBleServiceTest.kt` (`4` tests) covering pause without BLE write, duplicate OsmAnd sample suppression, `READY` single replay with original `seq` / `IDLE` no-op, and `sendToBle = false` restore.
+
+### Verification Results (Merged `main`)
+- **Host C++ Unit Tests (`g++ -std=gnu++17 -Wall -Wextra -Werror -Iinclude src/telemetry_protocol.cpp src/telemetry_scheduler.cpp tests/test_telemetry_scheduler.cpp -o /tmp/test_telemetry_scheduler && /tmp/test_telemetry_scheduler`):** `All telemetry_scheduler host tests passed (7/7).`
+- **PlatformIO Builds (`bench_esp32s3` & `target_esp32s3_lcd5`):** `SUCCESS` (`bench_esp32s3`: `RAM 10.3%` `33,640 B`, `Flash 17.1%` `572,581 B`; `target_esp32s3_lcd5`: `RAM 10.3%` `33,640 B`, `Flash 8.7%` `572,661 B`).
+- **Android Gradle (`./gradlew lintDebug testDebugUnitTest assembleDebug --no-daemon`):** `BUILD SUCCESSFUL` (`lintDebug`: `0` errors / `53` warnings; `testDebugUnitTest`: `43` passed across 9 suites, `0` failed, `0` skipped; `assembleDebug`: succeeded).
+- **Live Hardware OTA (`/dev/ttyACM0` + `I2404` Android 16):**
+  - Flashed `bench_esp32s3` to `/dev/ttyACM0` and installed `app-debug.apk` on `I2404`; connected to `Cluster-BLE` (`MTU: 256`) and subscribed to `Cluster Telemetry` + `0x2A19` `NOTIFY`.
+  - Verified `Next Step` (`seq=1`), `Start` (`seq=2..3`), `Pause` (`Resume` UI state with `0` `[NAV]` BLE frames emitted while paused), and `Disconnect` (`reason=0x213`) → `Reconnect` replaying exactly 1 frame with original `seq=3`.
+  - Verified `preset low` → `150 ms` later `batt 12` (`queued(<=1Hz)` → `Flushed` `12%`/`14%` `LOW_BATT|LOW_FUEL|SIM`, `tx_ntf=6`, phone `TX: 4 RX: 4`), `preset ok`, `Reset Idle` (`seq=4`, `IDLE`), clean disconnect (`rx_ok=19 rx_err=0 tx_ntf=6`), and zero `AndroidRuntime:E` crashes.
