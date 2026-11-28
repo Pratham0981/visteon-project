@@ -8,6 +8,7 @@
 #include <freertos/task.h>
 
 #include "ble_config.h"
+#include "telemetry_scheduler.h"
 
 namespace ble_nav {
 namespace {
@@ -36,11 +37,7 @@ portMUX_TYPE g_subMux = portMUX_INITIALIZER_UNLOCKED;
 SubPeerList g_telemetrySubs{};
 SubPeerList g_battSubs{};
 
-telemetry_proto::TelemetryState g_currentTelemetry{};
-telemetry_proto::TelemetryState g_lastNotified{};
-uint32_t g_lastNotifyMs = 0;
-bool g_hasNotified = false;
-bool g_hasPendingNotify = false;
+telemetry_sched::TelemetryScheduler g_scheduler{};
 
 void setPeerSubscribedLocked(SubPeerList& list, uint16_t handle, bool enabled) {
     for (uint8_t i = 0; i < list.count; ++i) {
@@ -69,13 +66,6 @@ void snapshotSubscriptions(SubPeerList& outTel, SubPeerList& outBatt) {
     outTel = g_telemetrySubs;
     outBatt = g_battSubs;
     taskEXIT_CRITICAL(&g_subMux);
-}
-
-bool hasAnySubscribers() {
-    taskENTER_CRITICAL(&g_subMux);
-    const bool active = (g_telemetrySubs.count > 0 || g_battSubs.count > 0);
-    taskEXIT_CRITICAL(&g_subMux);
-    return active;
 }
 
 void pushLinkEvent(LinkEventType type, const NimBLEConnInfo& connInfo, int reason = 0) {
@@ -178,55 +168,66 @@ void writeTelemetryAttributes(const telemetry_proto::TelemetryState& state, bool
     }
 }
 
-TelemetryNotifyStatus flushTelemetryNotify(uint32_t nowMs) {
+struct NimbleNotifyContext {
+    const SubPeerList& telSubs;
+    const SubPeerList& battSubs;
+};
+
+bool notifyTelemetryCallback(const telemetry_proto::TelemetryState& state, void* ctx) {
+    auto* notifyCtx = static_cast<NimbleNotifyContext*>(ctx);
+    if (notifyCtx == nullptr || g_telemetryChar == nullptr || notifyCtx->telSubs.count == 0) {
+        return false;
+    }
+
+    uint8_t frame[telemetry_proto::kFrameSize]{};
+    const size_t len = telemetry_proto::encode(state, frame, sizeof(frame));
+    bool anyAccepted = false;
+    for (uint8_t i = 0; i < notifyCtx->telSubs.count; ++i) {
+        if (g_telemetryChar->notify(frame, len, notifyCtx->telSubs.handles[i])) {
+            anyAccepted = true;
+            ++g_txNotifyCount;
+        }
+    }
+    return anyAccepted;
+}
+
+bool notifyBatteryCallback(uint8_t battPct, void* ctx) {
+    auto* notifyCtx = static_cast<NimbleNotifyContext*>(ctx);
+    if (notifyCtx == nullptr || g_battLevelChar == nullptr || notifyCtx->battSubs.count == 0) {
+        return false;
+    }
+
+    const uint8_t clamped = telemetry_proto::clampPercent(battPct);
+    bool anyAccepted = false;
+    for (uint8_t i = 0; i < notifyCtx->battSubs.count; ++i) {
+        if (g_battLevelChar->notify(&clamped, 1, notifyCtx->battSubs.handles[i])) {
+            anyAccepted = true;
+            ++g_txNotifyCount;
+        }
+    }
+    return anyAccepted;
+}
+
+TelemetryNotifyStatus dispatchTelemetry(uint32_t nowMs) {
     TelemetryNotifyStatus status{};
-    if (g_currentTelemetry == g_lastNotified) {
-        g_hasPendingNotify = false;
-        return status;
-    }
-
-    if (connectedCount() == 0) {
-        g_lastNotified = g_currentTelemetry;
-        g_hasPendingNotify = false;
-        return status;
-    }
-
+    const uint8_t peers = connectedCount();
     SubPeerList telSubs{};
     SubPeerList battSubs{};
-    snapshotSubscriptions(telSubs, battSubs);
-    if (telSubs.count == 0 && battSubs.count == 0) {
-        // Keep pending until a connected peer subscribes to CCCD or disconnects.
-        g_hasPendingNotify = true;
-        return status;
+    if (peers > 0) {
+        snapshotSubscriptions(telSubs, battSubs);
     }
 
-    if (telSubs.count > 0 && g_telemetryChar != nullptr) {
-        uint8_t frame[telemetry_proto::kFrameSize]{};
-        const size_t len = telemetry_proto::encode(g_currentTelemetry, frame, sizeof(frame));
-        for (uint8_t i = 0; i < telSubs.count; ++i) {
-            if (g_telemetryChar->notify(frame, len, telSubs.handles[i])) {
-                status.notified_telemetry = true;
-                ++g_txNotifyCount;
-            }
-        }
-    }
-
-    if (g_currentTelemetry.batt_pct != g_lastNotified.batt_pct &&
-        battSubs.count > 0 &&
-        g_battLevelChar != nullptr) {
-        const uint8_t battPct = telemetry_proto::clampPercent(g_currentTelemetry.batt_pct);
-        for (uint8_t i = 0; i < battSubs.count; ++i) {
-            if (g_battLevelChar->notify(&battPct, 1, battSubs.handles[i])) {
-                status.notified_battery = true;
-                ++g_txNotifyCount;
-            }
-        }
-    }
-
-    g_lastNotified = g_currentTelemetry;
-    g_lastNotifyMs = nowMs;
-    g_hasNotified = true;
-    g_hasPendingNotify = false;
+    NimbleNotifyContext ctx{telSubs, battSubs};
+    const telemetry_sched::NotifyCallbacks callbacks{
+        &notifyTelemetryCallback,
+        &notifyBatteryCallback,
+        &ctx,
+    };
+    const telemetry_sched::DispatchStatus dStatus =
+        g_scheduler.dispatch(nowMs, peers, telSubs.count, battSubs.count, callbacks);
+    status.notified_telemetry = dStatus.notified_telemetry;
+    status.notified_battery = dStatus.notified_battery;
+    status.deferred = dStatus.deferred;
     return status;
 }
 
@@ -316,14 +317,8 @@ bool init(const telemetry_proto::TelemetryState& initialTelemetry) {
     }
     g_battLevelChar->setCallbacks(&g_telemetryCharCallbacks);
 
-    g_currentTelemetry = initialTelemetry;
-    g_currentTelemetry.batt_pct = telemetry_proto::clampPercent(g_currentTelemetry.batt_pct);
-    g_currentTelemetry.fuel_pct = telemetry_proto::clampPercent(g_currentTelemetry.fuel_pct);
-    g_currentTelemetry.rsv = 0;
-    g_lastNotified = g_currentTelemetry;
-    g_hasNotified = false;
-    g_hasPendingNotify = false;
-    writeTelemetryAttributes(g_currentTelemetry, true);
+    g_scheduler.reset(initialTelemetry);
+    writeTelemetryAttributes(g_scheduler.current(), true);
 
     if (!g_server->start()) {
         return false;
@@ -366,64 +361,25 @@ bool pollSubscribeEvent(SubscribeEvent& out) {
 }
 
 TelemetryNotifyStatus updateTelemetry(const telemetry_proto::TelemetryState& next, uint32_t nowMs) {
-    telemetry_proto::TelemetryState normalized = next;
-    normalized.batt_pct = telemetry_proto::clampPercent(normalized.batt_pct);
-    normalized.fuel_pct = telemetry_proto::clampPercent(normalized.fuel_pct);
-    normalized.rsv = 0;
-
-    TelemetryNotifyStatus status{};
-    if (normalized != g_currentTelemetry) {
-        const bool battPctChanged = (normalized.batt_pct != g_currentTelemetry.batt_pct);
-        g_currentTelemetry = normalized;
-        writeTelemetryAttributes(g_currentTelemetry, battPctChanged);
-        status.value_changed = true;
+    const telemetry_sched::ValueChange change = g_scheduler.setTelemetry(next);
+    if (change.value_changed) {
+        writeTelemetryAttributes(g_scheduler.current(), change.batt_pct_changed);
     }
 
-    if (g_currentTelemetry == g_lastNotified) {
-        g_hasPendingNotify = false;
-        return status;
-    }
-
-    if (connectedCount() == 0) {
-        g_lastNotified = g_currentTelemetry;
-        g_hasPendingNotify = false;
-        return status;
-    }
-
-    if (!hasAnySubscribers()) {
-        g_hasPendingNotify = true;
-        return status;
-    }
-
-    if (!g_hasNotified || (nowMs - g_lastNotifyMs) >= ble_cfg::kTelemetryMinNotifyIntervalMs) {
-        const TelemetryNotifyStatus flushStatus = flushTelemetryNotify(nowMs);
-        status.notified_telemetry = flushStatus.notified_telemetry;
-        status.notified_battery = flushStatus.notified_battery;
-    } else {
-        g_hasPendingNotify = true;
-        status.deferred = true;
-    }
-
+    TelemetryNotifyStatus status = dispatchTelemetry(nowMs);
+    status.value_changed = change.value_changed;
     return status;
 }
 
 TelemetryNotifyStatus tickTelemetry(uint32_t nowMs) {
-    if (!g_hasPendingNotify) {
+    if (!g_scheduler.hasPending()) {
         return TelemetryNotifyStatus{};
     }
-    if (connectedCount() == 0) {
-        g_lastNotified = g_currentTelemetry;
-        g_hasPendingNotify = false;
-        return TelemetryNotifyStatus{};
-    }
-    if (g_hasNotified && (nowMs - g_lastNotifyMs) < ble_cfg::kTelemetryMinNotifyIntervalMs) {
-        return TelemetryNotifyStatus{};
-    }
-    return flushTelemetryNotify(nowMs);
+    return dispatchTelemetry(nowMs);
 }
 
 const telemetry_proto::TelemetryState& currentTelemetry() {
-    return g_currentTelemetry;
+    return g_scheduler.current();
 }
 
 uint8_t connectedCount() {
