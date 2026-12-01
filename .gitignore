@@ -11,3 +11,17 @@ android/build/
 android/app/build/
 android/*.iml
 android/.cxx/
+
+# Collaboration bridge, local agent state, generated reports & credentials/secrets
+.bridge/
+.agents/
+docs/reports/*.html
+.env
+.env.*
+*.pem
+*.key
+*.p12
+*.jks
+*.keystore
+*credentials*.json
+*secret*

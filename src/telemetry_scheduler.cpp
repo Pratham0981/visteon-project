@@ -41,21 +41,25 @@ bool TelemetryScheduler::hasDeliverablePending(uint8_t telemetrySubCount,
            (hasPendingBattery() && batterySubCount > 0);
 }
 
+void TelemetryScheduler::onAllPeersDisconnected() {
+    lastAcceptedTel_ = current_;
+    lastAcceptedBattPct_ = current_.batt_pct;
+    hasAttempted_ = false;
+    lastAttemptMs_ = 0;
+}
+
 DispatchStatus TelemetryScheduler::dispatch(uint32_t nowMs,
                                             uint8_t connectedCount,
                                             uint8_t telemetrySubCount,
                                             uint8_t batterySubCount,
                                             const NotifyCallbacks& callbacks) {
     DispatchStatus status{};
-    if (!hasPending()) {
+    if (connectedCount == 0) {
+        onAllPeersDisconnected();
         return status;
     }
 
-    if (connectedCount == 0) {
-        lastAcceptedTel_ = current_;
-        lastAcceptedBattPct_ = current_.batt_pct;
-        hasAttempted_ = false;
-        lastAttemptMs_ = 0;
+    if (!hasPending()) {
         return status;
     }
 
@@ -93,10 +97,7 @@ DispatchStatus TelemetryScheduler::dispatch(uint32_t nowMs,
         lastAttemptMs_ = nowMs;
     }
 
-    if (!status.notified_telemetry && !status.notified_battery &&
-        hasDeliverablePending(telemetrySubCount, batterySubCount)) {
-        status.deferred = true;
-    }
+    status.deferred = hasDeliverablePending(telemetrySubCount, batterySubCount);
 
     return status;
 }

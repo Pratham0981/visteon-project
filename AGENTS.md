@@ -12,13 +12,22 @@
 - **Android Companion (`android/`):** Built against `compileSdk 34` / `targetSdk 34` / `minSdk 26` using local Android SDK at `/home/pratham/Android/Sdk` (`android/local.properties`, gitignored) and deployed to USB-connected Android 16 (`I2404`) via `adb`. Note: if `/dev/ttyACM0` TX stalls (`TIOCOUTQ > 0`) after an orphaned monitor exits, `/usr/bin/usbreset 303a:1001` clears the USB-Serial/JTAG pipe.
 
 ## Working Rules
-- Execute **one small, verifiable task at a time** — build, flash to `/dev/ttyACM0`, verify serial output, explain clearly what was done and how it works, then wait for user confirmation before the next step.
+- Execute **one small, verifiable task at a time** — for hardware flashing steps (`/dev/ttyACM0`, bench verification), build, flash, verify serial output, explain clearly what was done and how it works, then wait for user confirmation before the next hardware step. For independent software or prep tasks, proceed immediately after syncing to Drive (per the Collaboration Bridge rules below).
 - Ask instead of assuming when hardware, app protocol, or integration scope is unclear.
 - Keep all project files inside `/home/pratham/Documents/VISTEON_PRoject`.
 - After every verified milestone: update `docs/WORK_LOG.md`, make a clean `git` commit on `main`, and refresh `codebase-memory-mcp` (`index_repository` + `manage_adr`).
 
+## Google Drive Collaboration Bridge
+- **Before starting a new task:** Run `./bridge-sync.sh` and read `.bridge/out/GEMINI_REVIEW.txt` if present. Prioritize fixing critical bugs or architectural blockers listed there before adding new features.
+- **After finishing a task OR after 2 consecutive test/build failures:**
+  1. Save the relevant test/build output to `.bridge/in/TEST_LOG.txt`.
+  2. Update `.bridge/in/HANDOFF.txt` with 3 brief sections: `Completed`, `Needs Review / Open Questions`, and `Working On Next`.
+  3. Run `./bridge-sync.sh`.
+  4. Tell the user: `"Synced to Drive. Ping Gemini to review VISTEON_PRoject."` and proceed to the next independent task immediately (except hardware flashing steps, which still require user confirmation).
+- **Security rule:** Never write secrets, tokens, API keys, or `.env` contents into `.bridge/in/`.
+
 ## Context Pointers
-- **`docs/WORK_LOG.md`** — Read at session start or before planning the next step for completed milestones, build metrics, and test outcomes (**Step 1 complete** `addab69`; **Step 2 complete & OTA verified** `7be6e85`; **Step 3 complete & OTA verified** `2c92c4a`/`ddfd769`; **Step 4A complete & OTA verified** `e214f8d` + **Step 4A Hardening** `28e8528`; **Step 4B complete & OTA verified** on `I2404` Android 16 + `OsmAnd~ 5.4.10`; **Next:** `target_esp32s3_lcd5` `7Semi ADS1115` / `800×480` RGB LCD display integration).
+- **`docs/WORK_LOG.md`** — Read at session start or before planning the next step for completed milestones, build metrics, and test outcomes (**Step 1 complete** `addab69`; **Step 2 complete & OTA verified** `7be6e85`; **Step 3 complete & OTA verified** `2c92c4a`/`ddfd769`; **Step 4A complete & OTA verified** `e214f8d` + **Step 4A Hardening** `28e8528`; **Step 4B complete & OTA verified** `19a489e`; **Step 4C complete & OTA verified** `e59095f`, `b933ed5`, `472640d`, `ee849f3`; **Next:** live verification of Task 1–5 audit fixes, then `target_esp32s3_lcd5` `7Semi ADS1115` / `800×480` RGB LCD display integration). Run `./tests/run_host_tests.sh` for host C++ checks.
 - **`docs/nav_ble_research.md`** — Read before Step 3 / Step 4 for Android BLE rules, planned `Cluster Telemetry` schema, OsmAnd AIDL + demo simulator strategy, and NimBLE `v2.5.2` constraints.
 - **`docs/requirements.md`** — Read when scoping GATT characteristics, FR-1..FR-6, or target hardware constraints (`Android only` locked).
 - **`codebase-memory-mcp` (`home-pratham-Documents-VISTEON_PRoject`)** — Run `manage_adr(mode="get")` and `index_status` for the persisted ADR and code graph.

@@ -2,6 +2,7 @@ package com.visteon.cluster.companion.nav
 
 import com.visteon.cluster.companion.protocol.NavFrame
 import com.visteon.cluster.companion.protocol.NavManeuver
+import com.visteon.cluster.companion.protocol.NavProtocol
 import com.visteon.cluster.companion.protocol.NavStatus
 
 /**
@@ -161,19 +162,11 @@ object OsmAndTurnMapper {
     private fun pickStreet(vararg candidates: String?, fallback: String): String {
         for (candidate in candidates) {
             if (candidate == null) continue
-            val sanitized = sanitizeControlChars(candidate).trim()
+            val sanitized = NavProtocol.sanitizeControlChars(candidate).trim()
             if (sanitized.isNotEmpty()) {
                 return sanitized
             }
         }
         return fallback
-    }
-
-    private fun sanitizeControlChars(input: String): String {
-        val sb = StringBuilder(input.length)
-        for (ch in input) {
-            sb.append(if (ch.code < 0x20 || ch.code == 0x7F) ' ' else ch)
-        }
-        return sb.toString()
     }
 }

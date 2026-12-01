@@ -40,8 +40,8 @@ struct FakeBleSink {
 
 telemetry_proto::TelemetryState makeState(uint16_t battPct, uint16_t fuelPct) {
     telemetry_proto::TelemetryState state{};
-    telemetry_proto::setBatteryPercent(state, battPct);
-    telemetry_proto::setFuelPercent(state, fuelPct);
+    telemetry_proto::setBatteryPercent(state, battPct, true);
+    telemetry_proto::setFuelPercent(state, fuelPct, true);
     return state;
 }
 
@@ -167,11 +167,11 @@ void testPartialCharacteristicAcceptance() {
     sink.nextTelResult = true;
     sink.nextBattResult = false;
 
-    // Telemetry accepted, Battery rejected.
+    // Telemetry accepted, Battery rejected -> deferred remains true for remaining battery retry.
     const auto first = sched.dispatch(50, 1, 1, 1, sink.callbacks());
     assert(first.notified_telemetry);
     assert(!first.notified_battery);
-    assert(!first.deferred);
+    assert(first.deferred);
     assert(sched.lastAcceptedTelemetry() == next);
     assert(sched.lastAcceptedBatteryPct() == 85);
     assert(!sched.hasPendingTelemetry());
@@ -356,6 +356,35 @@ void testMillisWrapAround() {
     assert(!sched.hasPending());
 }
 
+void testDisconnectWithoutPendingClearsRateLimit() {
+    telemetry_sched::TelemetryScheduler sched;
+    sched.reset(makeState(85, 72));
+
+    FakeBleSink sink;
+    sched.setTelemetry(makeState(80, 72));
+    const auto first = sched.dispatch(1000, 1, 1, 1, sink.callbacks());
+    assert(first.notified_telemetry);
+    assert(first.notified_battery);
+    assert(!sched.hasPending());
+    assert(sched.hasAttempted());
+
+    // Disconnect when there is NO pending telemetry must still clear rate-limit state.
+    const auto disconn = sched.dispatch(1200, 0, 0, 0, sink.callbacks());
+    assert(!disconn.notified_telemetry);
+    assert(!disconn.notified_battery);
+    assert(!disconn.deferred);
+    assert(!sched.hasAttempted());
+    assert(sched.lastAttemptMs() == 0);
+
+    // Quick reconnect within 1000 ms notifies immediately on new change.
+    sched.setTelemetry(makeState(79, 72));
+    const auto reconn = sched.dispatch(1300, 1, 1, 1, sink.callbacks());
+    assert(reconn.notified_telemetry);
+    assert(reconn.notified_battery);
+    assert(!reconn.deferred);
+    assert(sink.telCalls == 2);
+}
+
 } // namespace
 
 int main() {
@@ -366,7 +395,8 @@ int main() {
     testNoSubscriberAndDisconnectHandling();
     testCoalescingAndRevertWhilePending();
     testMillisWrapAround();
+    testDisconnectWithoutPendingClearsRateLimit();
 
-    std::printf("All telemetry_scheduler host tests passed (7/7).\n");
+    std::printf("All telemetry_scheduler host tests passed (8/8).\n");
     return 0;
 }

@@ -162,4 +162,110 @@ class OsmAndAidlClientExtractTest {
             ).routeActive
         )
     }
+
+    @Test
+    fun `pending bind skips duplicate connect within timeout, expires after timeout, and respects forceRebind`() {
+        val pkg = "net.osmand.plus"
+
+        // Within 5s window and forceRebind=false -> skip duplicate bindService.
+        assertTrue(
+            OsmAndAidlClient.shouldSkipPendingBind(
+                isBound = true,
+                isBindingPending = true,
+                boundPackage = pkg,
+                targetPackage = pkg,
+                hasProxy = false,
+                forceRebind = false,
+                nowMs = 13_999L,
+                bindStartedAtMs = 10_000L
+            )
+        )
+
+        // At or past 5s pending timeout -> allow fresh rebind.
+        assertFalse(
+            OsmAndAidlClient.shouldSkipPendingBind(
+                isBound = true,
+                isBindingPending = true,
+                boundPackage = pkg,
+                targetPackage = pkg,
+                hasProxy = false,
+                forceRebind = false,
+                nowMs = 15_000L,
+                bindStartedAtMs = 10_000L
+            )
+        )
+
+        // Explicit user reconnect (forceRebind=true) never skips even right after bind started.
+        assertFalse(
+            OsmAndAidlClient.shouldSkipPendingBind(
+                isBound = true,
+                isBindingPending = true,
+                boundPackage = pkg,
+                targetPackage = pkg,
+                hasProxy = false,
+                forceRebind = true,
+                nowMs = 10_050L,
+                bindStartedAtMs = 10_000L
+            )
+        )
+
+        // forceRebind=true must NOT skip even when an existing proxy is already bound.
+        assertTrue(
+            OsmAndAidlClient.shouldSkipExistingProxy(
+                forceRebind = false,
+                isBound = true,
+                hasProxy = true,
+                boundPackage = pkg,
+                targetPackage = pkg
+            )
+        )
+        assertFalse(
+            OsmAndAidlClient.shouldSkipExistingProxy(
+                forceRebind = true,
+                isBound = true,
+                hasProxy = true,
+                boundPackage = pkg,
+                targetPackage = pkg
+            )
+        )
+    }
+
+    @Test
+    fun `stale directionInfo expires on idle grace window and TTL so route end and nextTurnDistanceM work`() {
+        // Active turnInfo keeps recent directionInfo valid until DIRECTION_STALE_TTL_MS.
+        assertFalse(
+            OsmAndAidlClient.isDirectionInfoStale(
+                hasTurnInfo = true,
+                leftDistanceM = 500,
+                leftTimeSec = 60,
+                ageMs = OsmAndAidlClient.DIRECTION_STALE_TTL_MS - 1L
+            )
+        )
+        assertTrue(
+            OsmAndAidlClient.isDirectionInfoStale(
+                hasTurnInfo = true,
+                leftDistanceM = 500,
+                leftTimeSec = 60,
+                ageMs = OsmAndAidlClient.DIRECTION_STALE_TTL_MS
+            )
+        )
+
+        // Idle appInfo clears stale directionInfo once DIRECTION_IDLE_GRACE_MS elapses.
+        assertFalse(
+            OsmAndAidlClient.isDirectionInfoStale(
+                hasTurnInfo = false,
+                leftDistanceM = 0,
+                leftTimeSec = 0,
+                ageMs = OsmAndAidlClient.DIRECTION_IDLE_GRACE_MS - 1L
+            )
+        )
+        assertTrue(
+            OsmAndAidlClient.isDirectionInfoStale(
+                hasTurnInfo = false,
+                leftDistanceM = 0,
+                leftTimeSec = 0,
+                ageMs = OsmAndAidlClient.DIRECTION_IDLE_GRACE_MS
+            )
+        )
+    }
 }

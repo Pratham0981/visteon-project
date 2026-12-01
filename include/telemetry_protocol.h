@@ -49,15 +49,15 @@ struct TelemetryState {
 
 uint8_t clampPercent(uint16_t pct);
 
-void setBatteryPercent(TelemetryState& state, uint16_t pct, bool simulated = true);
-void setFuelPercent(TelemetryState& state, uint16_t pct, bool simulated = true);
-void setBatteryMillivolts(TelemetryState& state, uint16_t mv, bool simulated = true);
-void setFuelMillivolts(TelemetryState& state, uint16_t mv, bool simulated = true);
+void setBatteryPercent(TelemetryState& state, uint16_t pct, bool simulated);
+void setFuelPercent(TelemetryState& state, uint16_t pct, bool simulated);
+void setBatteryMillivolts(TelemetryState& state, uint16_t mv, bool simulated);
+void setFuelMillivolts(TelemetryState& state, uint16_t mv, bool simulated);
 
 /**
  * @brief Refresh warning and source flags from current battery/fuel percentages.
  */
-void recomputeFlags(TelemetryState& state, bool simulated = true);
+void recomputeFlags(TelemetryState& state, bool simulated);
 
 /**
  * @brief Encode TelemetryState into an 8-byte packed little-endian BLE payload.

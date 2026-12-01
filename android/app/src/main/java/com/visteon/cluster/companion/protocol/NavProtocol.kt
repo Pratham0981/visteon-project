@@ -142,10 +142,11 @@ object NavProtocol {
         return out.copyOf(outLen)
     }
 
-    private fun sanitizeControlChars(input: String): String {
+    internal fun sanitizeControlChars(input: String): String {
         val sb = StringBuilder(input.length)
         for (ch in input) {
-            sb.append(if (ch.code < 0x20 || ch.code == 0x7F) ' ' else ch)
+            val code = ch.code
+            sb.append(if (code < 0x20 || code == 0x7F || code in 0x80..0x9F) ' ' else ch)
         }
         return sb.toString()
     }

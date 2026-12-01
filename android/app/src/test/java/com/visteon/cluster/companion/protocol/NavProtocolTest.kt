@@ -81,16 +81,16 @@ class NavProtocolTest {
     }
 
     @Test
-    fun `sanitizes control characters in street text`() {
+    fun `sanitizes C0 and C1 control characters in street text`() {
         val frame = NavFrame(
             seq = 2,
             status = NavStatus.NAVIGATING,
             maneuver = NavManeuver.MERGE,
-            street = "Main\nSt\tEast"
+            street = "Main\nSt\tEast\u0085Ave\u009F"
         )
         val decoded = NavProtocol.decode(NavProtocol.encode(frame))
         assertNotNull(decoded)
-        assertEquals("Main St East", decoded!!.street)
+        assertEquals("Main St East Ave ", decoded!!.street)
     }
 
     @Test

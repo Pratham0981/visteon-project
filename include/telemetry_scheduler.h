@@ -41,6 +41,7 @@ public:
 
     void reset(const telemetry_proto::TelemetryState& initialTelemetry =
                    telemetry_proto::TelemetryState{});
+    void onAllPeersDisconnected();
 
     ValueChange setTelemetry(const telemetry_proto::TelemetryState& next);
 

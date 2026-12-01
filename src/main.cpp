@@ -95,8 +95,12 @@ void logTelemetry(const char* prefix,
     }
 
     const char* ntfNote = "no-change";
-    if (ntfStatus->notified_telemetry || ntfStatus->notified_battery) {
-        ntfNote = ntfStatus->notified_battery ? "notify(tel+batt)" : "notify(tel)";
+    if (ntfStatus->notified_telemetry && ntfStatus->notified_battery) {
+        ntfNote = ntfStatus->deferred ? "notify(tel+batt)+queued(<=1Hz)" : "notify(tel+batt)";
+    } else if (ntfStatus->notified_telemetry) {
+        ntfNote = ntfStatus->deferred ? "notify(tel)+queued(<=1Hz)" : "notify(tel)";
+    } else if (ntfStatus->notified_battery) {
+        ntfNote = ntfStatus->deferred ? "notify(batt)+queued(<=1Hz)" : "notify(batt)";
     } else if (ntfStatus->deferred) {
         ntfNote = "queued(<=1Hz)";
     } else if (ntfStatus->value_changed) {
@@ -173,23 +177,23 @@ void applyTelemetryUpdate(const telemetry_proto::TelemetryState& next) {
 
 bool applyPreset(const char* name, telemetry_proto::TelemetryState& next) {
     if (std::strcmp(name, "full") == 0) {
-        telemetry_proto::setBatteryPercent(next, 100);
-        telemetry_proto::setFuelPercent(next, 100);
+        telemetry_proto::setBatteryPercent(next, 100, true);
+        telemetry_proto::setFuelPercent(next, 100, true);
         return true;
     }
     if (std::strcmp(name, "ok") == 0) {
-        telemetry_proto::setBatteryPercent(next, 85);
-        telemetry_proto::setFuelPercent(next, 72);
+        telemetry_proto::setBatteryPercent(next, 85, true);
+        telemetry_proto::setFuelPercent(next, 72, true);
         return true;
     }
     if (std::strcmp(name, "low") == 0) {
-        telemetry_proto::setBatteryPercent(next, 18);
-        telemetry_proto::setFuelPercent(next, 14);
+        telemetry_proto::setBatteryPercent(next, 18, true);
+        telemetry_proto::setFuelPercent(next, 14, true);
         return true;
     }
     if (std::strcmp(name, "crit") == 0) {
-        telemetry_proto::setBatteryPercent(next, 5);
-        telemetry_proto::setFuelPercent(next, 3);
+        telemetry_proto::setBatteryPercent(next, 5, true);
+        telemetry_proto::setFuelPercent(next, 3, true);
         return true;
     }
     return false;
@@ -236,7 +240,7 @@ void handleSerialCommand(char* line) {
             Serial.println("[CMD] Usage: batt <0..100>");
             return;
         }
-        telemetry_proto::setBatteryPercent(next, static_cast<uint16_t>(pct));
+        telemetry_proto::setBatteryPercent(next, static_cast<uint16_t>(pct), true);
         applyTelemetryUpdate(next);
         return;
     }
@@ -247,7 +251,7 @@ void handleSerialCommand(char* line) {
             Serial.println("[CMD] Usage: fuel <0..100>");
             return;
         }
-        telemetry_proto::setFuelPercent(next, static_cast<uint16_t>(pct));
+        telemetry_proto::setFuelPercent(next, static_cast<uint16_t>(pct), true);
         applyTelemetryUpdate(next);
         return;
     }
@@ -259,8 +263,8 @@ void handleSerialCommand(char* line) {
             Serial.println("[CMD] Usage: set <batt_pct 0..100> <fuel_pct 0..100>");
             return;
         }
-        telemetry_proto::setBatteryPercent(next, static_cast<uint16_t>(battPct));
-        telemetry_proto::setFuelPercent(next, static_cast<uint16_t>(fuelPct));
+        telemetry_proto::setBatteryPercent(next, static_cast<uint16_t>(battPct), true);
+        telemetry_proto::setFuelPercent(next, static_cast<uint16_t>(fuelPct), true);
         applyTelemetryUpdate(next);
         return;
     }
@@ -271,7 +275,7 @@ void handleSerialCommand(char* line) {
             Serial.println("[CMD] Usage: bmv <0..65535>");
             return;
         }
-        telemetry_proto::setBatteryMillivolts(next, static_cast<uint16_t>(mv));
+        telemetry_proto::setBatteryMillivolts(next, static_cast<uint16_t>(mv), true);
         applyTelemetryUpdate(next);
         return;
     }
@@ -282,7 +286,7 @@ void handleSerialCommand(char* line) {
             Serial.println("[CMD] Usage: fmv <0..65535>");
             return;
         }
-        telemetry_proto::setFuelMillivolts(next, static_cast<uint16_t>(mv));
+        telemetry_proto::setFuelMillivolts(next, static_cast<uint16_t>(mv), true);
         applyTelemetryUpdate(next);
         return;
     }
@@ -307,11 +311,13 @@ void handleSerialCommand(char* line) {
 }
 
 void pollSerialCommands() {
-    while (Serial.available() > 0) {
+    size_t bytesRead = 0;
+    while (bytesRead < kSerialCmdBufSize && Serial.available() > 0) {
         const int raw = Serial.read();
         if (raw < 0) {
             break;
         }
+        ++bytesRead;
         const unsigned char uc = static_cast<unsigned char>(raw);
         if (uc == '\r' || uc == '\n') {
             if (g_cmdOverflow) {
@@ -328,7 +334,7 @@ void pollSerialCommands() {
             continue;
         }
         if (uc == '\b' || uc == 0x7FU) {
-            if (g_cmdLen > 0) {
+            if (!g_cmdOverflow && g_cmdLen > 0) {
                 --g_cmdLen;
             }
             continue;
@@ -356,12 +362,12 @@ void setup() {
 
     Serial.println();
     Serial.println("========================================");
-    Serial.println("Instrument Cluster - BLE Step 3 Test");
+    Serial.println("Instrument Cluster - BLE Subsystem");
     Serial.println("========================================");
 
     telemetry_proto::TelemetryState initialTel{};
-    telemetry_proto::setBatteryPercent(initialTel, 85);
-    telemetry_proto::setFuelPercent(initialTel, 72);
+    telemetry_proto::setBatteryPercent(initialTel, 85, true);
+    telemetry_proto::setFuelPercent(initialTel, 72, true);
 
     g_bleReady = ble_nav::init(initialTel);
     if (!g_bleReady) {
@@ -408,8 +414,15 @@ void loop() {
 
     nav_proto::NavState nav{};
     if (ble_nav::pollNavUpdate(nav)) {
+        const bool wasActive = (g_latestNav.status != nav_proto::NavStatus::IDLE);
         g_latestNav = nav;
-        logNavFrame(g_latestNav);
+        if (nav.status == nav_proto::NavStatus::IDLE && nav.seq == 0) {
+            if (wasActive) {
+                Serial.println("[NAV] Peer disconnected; NavState reset to IDLE");
+            }
+        } else {
+            logNavFrame(g_latestNav);
+        }
     }
 
     ble_nav::NavErrorEvent errEvt{};

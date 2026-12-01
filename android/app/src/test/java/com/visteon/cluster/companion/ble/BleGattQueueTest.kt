@@ -254,4 +254,31 @@ class BleGattQueueTest {
         assertEquals(op2, queue.onCharacteristicRead(sessionId, BleConstants.BATTERY_LEVEL_CHAR_UUID))
         assertTrue(scheduler.scheduled.isEmpty())
     }
+
+    @Test
+    fun `synchronous WriteDescriptor dispatch failure emits DescriptorWriteOutcome Failed`() {
+        val scheduler = FakeTimeoutScheduler()
+        val descOutcomes = mutableListOf<BleGattQueue.DescriptorWriteOutcome>()
+        val session = FakeGattSession {
+            BleGattQueue.DispatchOutcome.Failed(status = 201, reason = "status=201")
+        }
+        val queue = BleGattQueue(
+            scheduler = scheduler,
+            onDescriptorOutcome = { descOutcomes.add(it) }
+        )
+
+        val sessionId = queue.attachSession(session)
+        val op = BleGattQueue.Operation.WriteDescriptor(
+            targetUuid = BleConstants.TELEMETRY_CHAR_UUID,
+            payload = byteArrayOf(0x01, 0x00),
+            label = "Cluster Telemetry CCCD"
+        )
+        assertTrue(queue.enqueue(op))
+        assertEquals(
+            listOf(BleGattQueue.DescriptorWriteOutcome.Failed(op, sessionId, status = 201, reason = "status=201")),
+            descOutcomes
+        )
+        assertFalse(queue.hasInFlight())
+        assertTrue(scheduler.scheduled.isEmpty())
+    }
 }

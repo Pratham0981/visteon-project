@@ -3,6 +3,7 @@
 #include <NimBLEDevice.h>
 #include <atomic>
 #include <cstdio>
+#include <cstring>
 #include <freertos/FreeRTOS.h>
 #include <freertos/queue.h>
 #include <freertos/task.h>
@@ -13,7 +14,9 @@
 namespace ble_nav {
 namespace {
 
-constexpr size_t kMaxSubscribedPeers = 8;
+// Single-companion-phone policy: only one peer is connected/subscribed at a time
+// (advertising restarts solely when connectedCount drops to 0).
+constexpr size_t kMaxSubscribedPeers = 1;
 
 struct SubPeerList {
     uint16_t handles[kMaxSubscribedPeers]{};
@@ -21,6 +24,7 @@ struct SubPeerList {
 };
 
 NimBLEServer* g_server = nullptr;
+NimBLECharacteristic* g_navChar = nullptr;
 NimBLECharacteristic* g_telemetryChar = nullptr;
 NimBLECharacteristic* g_battLevelChar = nullptr;
 
@@ -31,13 +35,56 @@ QueueHandle_t g_subQueue = nullptr;
 
 std::atomic<uint32_t> g_rxValidCount{0};
 std::atomic<uint32_t> g_rxErrorCount{0};
+std::atomic<uint32_t> g_zeroPeerEpoch{0};
 uint32_t g_txNotifyCount = 0;
+uint32_t g_lastHandledZeroPeerEpoch = 0;
+
+// Owned strictly by Core 0 (init + NimBLE callbacks) so malformed writes or
+// disconnects never leave corrupt bytes in g_navChar or race across cores.
+uint8_t g_lastValidNavRaw[nav_proto::kMaxFrameSize]{};
+size_t g_lastValidNavLen = 0;
 
 portMUX_TYPE g_subMux = portMUX_INITIALIZER_UNLOCKED;
 SubPeerList g_telemetrySubs{};
 SubPeerList g_battSubs{};
 
 telemetry_sched::TelemetryScheduler g_scheduler{};
+
+void resetLastValidNavRawToIdle() {
+    g_lastValidNavLen =
+        nav_proto::encodeIdleFrame(g_lastValidNavRaw, sizeof(g_lastValidNavRaw));
+}
+
+void cleanupInitFailure() {
+    if (g_navQueue != nullptr) {
+        vQueueDelete(g_navQueue);
+        g_navQueue = nullptr;
+    }
+    if (g_errQueue != nullptr) {
+        vQueueDelete(g_errQueue);
+        g_errQueue = nullptr;
+    }
+    if (g_linkQueue != nullptr) {
+        vQueueDelete(g_linkQueue);
+        g_linkQueue = nullptr;
+    }
+    if (g_subQueue != nullptr) {
+        vQueueDelete(g_subQueue);
+        g_subQueue = nullptr;
+    }
+    g_server = nullptr;
+    g_navChar = nullptr;
+    g_telemetryChar = nullptr;
+    g_battLevelChar = nullptr;
+}
+
+void syncZeroPeerEpoch() {
+    const uint32_t epoch = g_zeroPeerEpoch.load(std::memory_order_acquire);
+    if (epoch != g_lastHandledZeroPeerEpoch) {
+        g_lastHandledZeroPeerEpoch = epoch;
+        g_scheduler.onAllPeersDisconnected();
+    }
+}
 
 void setPeerSubscribedLocked(SubPeerList& list, uint16_t handle, bool enabled) {
     for (uint8_t i = 0; i < list.count; ++i) {
@@ -68,14 +115,17 @@ void snapshotSubscriptions(SubPeerList& outTel, SubPeerList& outBatt) {
     taskEXIT_CRITICAL(&g_subMux);
 }
 
-void pushLinkEvent(LinkEventType type, const NimBLEConnInfo& connInfo, int reason = 0) {
+void pushLinkEvent(LinkEventType type,
+                   const NimBLEConnInfo& connInfo,
+                   int reason = 0,
+                   uint16_t mtuOverride = 0) {
     if (g_linkQueue == nullptr) {
         return;
     }
     LinkEvent evt{};
     evt.type = type;
     evt.handle = connInfo.getConnHandle();
-    evt.mtu = connInfo.getMTU();
+    evt.mtu = (mtuOverride != 0) ? mtuOverride : connInfo.getMTU();
     evt.conn_interval = connInfo.getConnInterval();
     evt.reason = reason;
     std::snprintf(evt.addr, sizeof(evt.addr), "%s", connInfo.getAddress().toString().c_str());
@@ -89,15 +139,27 @@ class ClusterServerCallbacks : public NimBLEServerCallbacks {
     }
 
     void onDisconnect(NimBLEServer* pServer, NimBLEConnInfo& connInfo, int reason) override {
-        (void)pServer;
         removePeerFromAllSubs(connInfo.getConnHandle());
+        const uint8_t remainingPeers = (pServer != nullptr) ? pServer->getConnectedCount() : 0;
+        if (remainingPeers == 0) {
+            resetLastValidNavRawToIdle();
+            if (g_navChar != nullptr) {
+                g_navChar->setValue(g_lastValidNavRaw, g_lastValidNavLen);
+            }
+            if (g_navQueue != nullptr) {
+                const nav_proto::NavState idleNav{};
+                xQueueOverwrite(g_navQueue, &idleNav);
+            }
+            g_zeroPeerEpoch.fetch_add(1, std::memory_order_release);
+        }
         pushLinkEvent(LinkEventType::DISCONNECTED, connInfo, reason);
-        NimBLEDevice::startAdvertising();
+        if (remainingPeers == 0) {
+            NimBLEDevice::startAdvertising();
+        }
     }
 
     void onMTUChange(uint16_t MTU, NimBLEConnInfo& connInfo) override {
-        (void)MTU;
-        pushLinkEvent(LinkEventType::MTU_UPDATED, connInfo);
+        pushLinkEvent(LinkEventType::MTU_UPDATED, connInfo, 0, MTU);
     }
 };
 
@@ -111,6 +173,10 @@ class NavFrameCallbacks : public NimBLECharacteristicCallbacks {
         const nav_proto::DecodeError err = nav_proto::decode(val.data(), val.size(), frame);
 
         if (err == nav_proto::DecodeError::OK) {
+            if (val.size() <= sizeof(g_lastValidNavRaw)) {
+                std::memcpy(g_lastValidNavRaw, val.data(), val.size());
+                g_lastValidNavLen = val.size();
+            }
             g_rxValidCount.fetch_add(1, std::memory_order_relaxed);
             if (g_navQueue != nullptr) {
                 xQueueOverwrite(g_navQueue, &frame);
@@ -118,6 +184,8 @@ class NavFrameCallbacks : public NimBLECharacteristicCallbacks {
             return;
         }
 
+        // Restore the last valid Nav Frame so subsequent GATT READs never observe malformed bytes.
+        pCharacteristic->setValue(g_lastValidNavRaw, g_lastValidNavLen);
         g_rxErrorCount.fetch_add(1, std::memory_order_relaxed);
         if (g_errQueue != nullptr) {
             NavErrorEvent errEvt{};
@@ -234,59 +302,64 @@ TelemetryNotifyStatus dispatchTelemetry(uint32_t nowMs) {
 } // namespace
 
 bool init(const telemetry_proto::TelemetryState& initialTelemetry) {
+    g_zeroPeerEpoch.store(0, std::memory_order_relaxed);
+    g_lastHandledZeroPeerEpoch = 0;
+
     g_navQueue = xQueueCreate(1, sizeof(nav_proto::NavState));
     g_errQueue = xQueueCreate(1, sizeof(NavErrorEvent));
     g_linkQueue = xQueueCreate(8, sizeof(LinkEvent));
     g_subQueue = xQueueCreate(8, sizeof(SubscribeEvent));
     if (g_navQueue == nullptr || g_errQueue == nullptr ||
         g_linkQueue == nullptr || g_subQueue == nullptr) {
-        if (g_navQueue != nullptr) { vQueueDelete(g_navQueue); g_navQueue = nullptr; }
-        if (g_errQueue != nullptr) { vQueueDelete(g_errQueue); g_errQueue = nullptr; }
-        if (g_linkQueue != nullptr) { vQueueDelete(g_linkQueue); g_linkQueue = nullptr; }
-        if (g_subQueue != nullptr) { vQueueDelete(g_subQueue); g_subQueue = nullptr; }
+        cleanupInitFailure();
         return false;
     }
 
     if (!NimBLEDevice::init(ble_cfg::kDeviceName)) {
+        cleanupInitFailure();
         return false;
     }
     NimBLEDevice::setMTU(ble_cfg::kPreferredMtu);
 
     g_server = NimBLEDevice::createServer();
     if (g_server == nullptr) {
+        cleanupInitFailure();
         return false;
     }
+    g_server->advertiseOnDisconnect(false);
     g_server->setCallbacks(&g_serverCallbacks, false);
 
     // 1. Custom Cluster Navigation & Telemetry Service
     NimBLEService* pClusterService = g_server->createService(ble_cfg::kClusterServiceUuid);
     if (pClusterService == nullptr) {
+        cleanupInitFailure();
         return false;
     }
 
-    NimBLECharacteristic* pNavChar = pClusterService->createCharacteristic(
+    g_navChar = pClusterService->createCharacteristic(
         ble_cfg::kNavFrameCharUuid,
         NIMBLE_PROPERTY::READ | NIMBLE_PROPERTY::WRITE | NIMBLE_PROPERTY::WRITE_NR,
         nav_proto::kMaxFrameSize);
-    if (pNavChar == nullptr) {
+    if (g_navChar == nullptr) {
+        cleanupInitFailure();
         return false;
     }
 
-    NimBLEDescriptor* pNavDesc = pNavChar->createDescriptor("2901", NIMBLE_PROPERTY::READ, 32);
+    NimBLEDescriptor* pNavDesc = g_navChar->createDescriptor("2901", NIMBLE_PROPERTY::READ, 32);
     if (pNavDesc != nullptr) {
         pNavDesc->setValue("Nav Frame");
     }
 
-    uint8_t idleFrame[nav_proto::kHeaderSize]{};
-    const size_t idleLen = nav_proto::encodeIdleFrame(idleFrame, sizeof(idleFrame));
-    pNavChar->setValue(idleFrame, idleLen);
-    pNavChar->setCallbacks(&g_navCharCallbacks);
+    resetLastValidNavRawToIdle();
+    g_navChar->setValue(g_lastValidNavRaw, g_lastValidNavLen);
+    g_navChar->setCallbacks(&g_navCharCallbacks);
 
     g_telemetryChar = pClusterService->createCharacteristic(
         ble_cfg::kTelemetryCharUuid,
         NIMBLE_PROPERTY::READ | NIMBLE_PROPERTY::NOTIFY,
         telemetry_proto::kFrameSize);
     if (g_telemetryChar == nullptr) {
+        cleanupInitFailure();
         return false;
     }
 
@@ -299,6 +372,7 @@ bool init(const telemetry_proto::TelemetryState& initialTelemetry) {
     // 2. Standard Bluetooth SIG Battery Service (0x180F / 0x2A19)
     NimBLEService* pBattService = g_server->createService(NimBLEUUID(ble_cfg::kBatteryServiceUuid16));
     if (pBattService == nullptr) {
+        cleanupInitFailure();
         return false;
     }
 
@@ -307,6 +381,7 @@ bool init(const telemetry_proto::TelemetryState& initialTelemetry) {
         NIMBLE_PROPERTY::READ | NIMBLE_PROPERTY::NOTIFY,
         1);
     if (g_battLevelChar == nullptr) {
+        cleanupInitFailure();
         return false;
     }
 
@@ -321,27 +396,36 @@ bool init(const telemetry_proto::TelemetryState& initialTelemetry) {
     writeTelemetryAttributes(g_scheduler.current(), true);
 
     if (!g_server->start()) {
+        cleanupInitFailure();
         return false;
     }
 
     NimBLEAdvertising* pAdvertising = NimBLEDevice::getAdvertising();
     if (pAdvertising == nullptr) {
+        cleanupInitFailure();
         return false;
     }
     // Enable scan response before setName() so the device name moves to scan response
     // while both the 128-bit cluster UUID and 16-bit Battery Service UUID fit in legacy ADV.
     pAdvertising->enableScanResponse(true);
     if (!pAdvertising->addServiceUUID(ble_cfg::kClusterServiceUuid)) {
+        cleanupInitFailure();
         return false;
     }
     if (!pAdvertising->addServiceUUID(NimBLEUUID(ble_cfg::kBatteryServiceUuid16))) {
+        cleanupInitFailure();
         return false;
     }
     if (!pAdvertising->setName(ble_cfg::kDeviceName)) {
+        cleanupInitFailure();
         return false;
     }
 
-    return pAdvertising->start();
+    if (!pAdvertising->start()) {
+        cleanupInitFailure();
+        return false;
+    }
+    return true;
 }
 
 bool pollNavUpdate(nav_proto::NavState& out) {
@@ -361,6 +445,7 @@ bool pollSubscribeEvent(SubscribeEvent& out) {
 }
 
 TelemetryNotifyStatus updateTelemetry(const telemetry_proto::TelemetryState& next, uint32_t nowMs) {
+    syncZeroPeerEpoch();
     const telemetry_sched::ValueChange change = g_scheduler.setTelemetry(next);
     if (change.value_changed) {
         writeTelemetryAttributes(g_scheduler.current(), change.batt_pct_changed);
@@ -372,7 +457,8 @@ TelemetryNotifyStatus updateTelemetry(const telemetry_proto::TelemetryState& nex
 }
 
 TelemetryNotifyStatus tickTelemetry(uint32_t nowMs) {
-    if (!g_scheduler.hasPending()) {
+    syncZeroPeerEpoch();
+    if (!g_scheduler.hasPending() && !(connectedCount() == 0 && g_scheduler.hasAttempted())) {
         return TelemetryNotifyStatus{};
     }
     return dispatchTelemetry(nowMs);

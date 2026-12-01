@@ -255,3 +255,35 @@ Verify the ESP32-S3 bench board boots, initializes `NimBLE`, advertises cleanly 
   - Flashed `bench_esp32s3` to `/dev/ttyACM0` and installed `app-debug.apk` on `I2404`; connected to `Cluster-BLE` (`MTU: 256`) and subscribed to `Cluster Telemetry` + `0x2A19` `NOTIFY`.
   - Verified `Next Step` (`seq=1`), `Start` (`seq=2..3`), `Pause` (`Resume` UI state with `0` `[NAV]` BLE frames emitted while paused), and `Disconnect` (`reason=0x213`) → `Reconnect` replaying exactly 1 frame with original `seq=3`.
   - Verified `preset low` → `150 ms` later `batt 12` (`queued(<=1Hz)` → `Flushed` `12%`/`14%` `LOW_BATT|LOW_FUEL|SIM`, `tx_ntf=6`, phone `TX: 4 RX: 4`), `preset ok`, `Reset Idle` (`seq=4`, `IDLE`), clean disconnect (`rx_ok=19 rx_err=0 tx_ntf=6`), and zero `AndroidRuntime:E` crashes.
+
+---
+
+## Step 4D — Full Codebase Bug Audit Hardening (Tasks 1–5) (2026-12-01)
+
+### Fixes Applied
+- **Task 1 (`BUG-T1-01`..`05` — Protocols & Scheduler):**
+  - `src/telemetry_scheduler.cpp`, `include/telemetry_scheduler.h`: Added `onAllPeersDisconnected()`, set `status.deferred = hasDeliverablePending(...)` so partial notify failures report `deferred = true`.
+  - `src/telemetry_protocol.cpp`, `include/telemetry_protocol.h`: Normalized `buf[7] = 0` in `encode()`, formatted unknown flag bits as `0x%02X`, prevented trailing `|` truncation in `formatFlags()`, and removed `= true` defaults on `simulated` setters.
+  - `src/nav_protocol.cpp`: Sanitized UTF-8 C1 control characters (`0xC2 0x80..0x9F`) to spaces with accurate `street_len`.
+  - Added host test suites `tests/test_telemetry_protocol.cpp` (`3/3`), `tests/test_nav_protocol.cpp` (`3/3`), `tests/run_host_tests.sh`, and updated `tests/test_telemetry_scheduler.cpp` (`8/8`).
+- **Task 2 (`BUG-T2-01`..`05` — ESP32 BLE Service & `main.cpp`):**
+  - `src/ble_nav_service.cpp`, `include/ble_nav_service.h`: Moved zero-peer `IDLE` reset (`g_lastValidNavRaw`, `g_navChar`, `g_navQueue`) into Core 0 `onDisconnect()` before `startAdvertising()`, added atomic `g_zeroPeerEpoch` + Core 1 `syncZeroPeerEpoch()`, removed Core 1 `resetNavToIdle()`, enforced single-peer policy (`kMaxSubscribedPeers = 1`, `advertiseOnDisconnect(false)`), restored `g_lastValidNavRaw` on rejected writes, added `cleanupInitFailure()` on all `init()` error paths, and forwarded `MTU` directly in `onMTUChange()`.
+  - `src/main.cpp`: Fixed `logTelemetry()` labels for battery-only and partial-deferred sends, capped `pollSerialCommands()` to 64 bytes/loop, ignored backspace while `g_cmdOverflow`, passed `simulated = true` explicitly, and updated boot banner.
+- **Task 3 (`BUG-T3-01`..`05` — Android BLE Client, Queue & Codecs):**
+  - `BleGattQueue.kt`: Marked `sessionWedged` `@Volatile`, added `DescriptorWriteOutcome` and `WriteDescriptor.retry()`.
+  - `ClusterBleManager.kt`: Guarded stale `ScanCallback` (`activeScanCallback !== self` + `!isScanning`), called `stopScanInternal()` in `closeActiveGatt()`, caught `SecurityException` in `connectGatt()`, marked `activeLink`/`hasNavChar` `@Volatile` and moved `NavProtocol.encode()` inside `runOnMain`, ignored transient `STATE_CONNECTING`, guarded duplicate `onConnected`/`onServicesDiscovered`, added `MAX_CCCD_WRITE_ATTEMPTS = 3` retries, fixed `"attempt 4/3"` log order, logged invalid `0x2A19` lengths, and made `AndroidGattLinkHandle.close()` idempotent.
+  - `TelemetryProtocol.kt`, `NavProtocol.kt`: Added `0x%02X` unknown flag formatting, strict `bytes.size == 1` check on `0x2A19`, and `0x80..0x9F` C1 control sanitization.
+- **Task 4 (`BUG-T4-01`..`05` — Service, OsmAnd AIDL & MainActivity):**
+  - `OsmAndAidlClient.kt`: Added `lastDirectionAtMs` + `isDirectionInfoStale()` (`1.5 s` idle grace, `4.0 s` TTL), per-bind `activeServiceConnection`, `!forceRebind` guard (`shouldSkipExistingProxy()`), `5 s` `bindTimeoutRunnable` watchdog, and `SecurityException`/`RuntimeException` IPC catches.
+  - `ClusterBleManager.kt`: Switched `disconnect()` and `shutdown()` from `postMain` to `runOnMain` for FIFO execution and synchronous `onDestroy()` close.
+  - `ClusterBleService.kt`: Tracked `lastStartId` + `stopSelfResult(lastStartId)`, gated scanning on `promoteToForegroundIfPermitted()`, and added `pendingUnsentFrame` retry in `NavStatePublisher`.
+  - `OsmAndTurnMapper.kt`: Reused `NavProtocol.sanitizeControlChars()`.
+  - `MainActivity.kt`, `BlePermissions.kt`: Added `!isBound` guard in `onServiceConnected()`, `NOT_INSTALLED` auto-reconnect, `BluetoothAdapter.ACTION_STATE_CHANGED` receiver + `onResume()` refresh, and API `< 31` `isLocationEnabledForBle()` readiness check.
+- **Task 5 (`BUG-T5-01`..`05` — Bridge, Hygiene, ProGuard, Build & Docs):**
+  - Updated `bridge-sync.sh` (`SNAPSHOT.txt` prioritizes production sources), `.gitignore` (`.agents/`, `docs/reports/*.html`), `android/app/proguard-rules.pro` (OsmAnd AIDL keep rules), `platformio.ini` (`NimBLE-Arduino@2.5.2`), `README.md`, and `AGENTS.md`.
+
+### Verification Results (Host + Builds; Live OTA Pending)
+- **Host C++ (`./tests/run_host_tests.sh`):** `14/14` passed (`8/8` telemetry_scheduler, `3/3` telemetry_protocol, `3/3` nav_protocol).
+- **PlatformIO Builds (`NimBLE-Arduino@2.5.2`):** `bench_esp32s3` `SUCCESS` (`RAM 10.3%`, `Flash 17.2%`, `582,785 B` image); `target_esp32s3_lcd5` `SUCCESS` (`RAM 10.3%`, `Flash 8.7%`, `582,865 B` image).
+- **Android Gradle (`./gradlew lintDebug testDebugUnitTest assembleDebug --no-daemon`):** `BUILD SUCCESSFUL` (`lintDebug`: `0` errors; `56/56` unit tests passed across 9 suites; `assembleDebug`: succeeded).
+

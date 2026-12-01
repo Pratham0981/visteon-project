@@ -2,6 +2,7 @@ package com.visteon.cluster.companion.protocol
 
 import java.nio.ByteBuffer
 import java.nio.ByteOrder
+import java.util.Locale
 
 data class ClusterTelemetry(
     val battMv: Int,
@@ -20,6 +21,13 @@ data class ClusterTelemetry(
             if (isLowBattery) add("LOW_BATT")
             if (isLowFuel) add("LOW_FUEL")
             if (isSimulated) add("SIM")
+            val knownMask = TelemetryProtocol.FLAG_LOW_BATTERY or
+                TelemetryProtocol.FLAG_LOW_FUEL or
+                TelemetryProtocol.FLAG_SIMULATED
+            val unknown = flags and knownMask.inv() and 0xFF
+            if (unknown != 0) {
+                add(String.format(Locale.US, "0x%02X", unknown))
+            }
         }
         return if (parts.isEmpty()) "NONE" else parts.joinToString("|")
     }
@@ -56,7 +64,7 @@ object TelemetryProtocol {
     }
 
     fun decodeBatteryLevelPct(bytes: ByteArray): Int? {
-        if (bytes.isEmpty()) {
+        if (bytes.size != 1) {
             return null
         }
         return (bytes[0].toInt() and 0xFF).coerceIn(0, 100)

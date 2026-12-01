@@ -16,7 +16,7 @@ class ClusterBleServiceTest {
     @Test
     fun `pausing demo updates UI snapshot without triggering a BLE write`() {
         val sentFrames = mutableListOf<NavFrame>()
-        val publisher = NavStatePublisher { frame -> sentFrames += frame }
+        val publisher = NavStatePublisher { frame -> sentFrames += frame; true }
 
         val started = publisher.startOrResumeDemo()
         assertTrue(started.isSimRunning)
@@ -45,7 +45,7 @@ class ClusterBleServiceTest {
     @Test
     fun `identical OsmAnd sample updates nothing on BLE while preserving latest UI state`() {
         val sentFrames = mutableListOf<NavFrame>()
-        val publisher = NavStatePublisher { frame -> sentFrames += frame }
+        val publisher = NavStatePublisher { frame -> sentFrames += frame; true }
 
         publisher.selectSource(NavSourceMode.OSMAND)
         assertTrue(sentFrames.isEmpty())
@@ -80,7 +80,7 @@ class ClusterBleServiceTest {
     @Test
     fun `entering READY replays active non-IDLE frame once with original seq and sends nothing when IDLE`() {
         val sentFrames = mutableListOf<NavFrame>()
-        val publisher = NavStatePublisher { frame -> sentFrames += frame }
+        val publisher = NavStatePublisher { frame -> sentFrames += frame; true }
 
         // While IDLE, transitioning all the way into READY sends nothing.
         publisher.onConnectionStateChanged(ConnectionState.SCANNING)
@@ -128,11 +128,48 @@ class ClusterBleServiceTest {
     @Test
     fun `restoring OSMAND source without BLE send updates UI state cleanly`() {
         val sentFrames = mutableListOf<NavFrame>()
-        val publisher = NavStatePublisher { frame -> sentFrames += frame }
+        val publisher = NavStatePublisher { frame -> sentFrames += frame; true }
 
         val restored = publisher.selectSource(NavSourceMode.OSMAND, sendToBle = false)
         assertEquals(NavSourceMode.OSMAND, restored.sourceMode)
         assertEquals(restored, publisher.navState.value)
         assertTrue(sentFrames.isEmpty())
+    }
+
+    @Test
+    fun `failed sendNavFrame retries identical active frame on subsequent poll`() {
+        val sentFrames = mutableListOf<NavFrame>()
+        var acceptSend = false
+        val publisher = NavStatePublisher { frame ->
+            if (acceptSend) {
+                sentFrames += frame
+                true
+            } else {
+                false
+            }
+        }
+
+        publisher.selectSource(NavSourceMode.OSMAND)
+        val sample = OsmAndNavSample(
+            routeActive = true,
+            directionDistanceM = 120,
+            directionTurnType = 2,
+            nextTurnTypeCode = "TL",
+            nextTurnName = "MG Road",
+            leftTimeSec = 60,
+            leftDistanceM = 400
+        )
+
+        // First send fails -> activeFrame updated in UI, not dropped permanently.
+        val snap1 = publisher.onOsmAndSample(sample)
+        assertEquals(1, snap1.frame.seq)
+        assertTrue(sentFrames.isEmpty())
+
+        // Identical sample while send succeeds -> retries seq=1 without advancing seq.
+        acceptSend = true
+        val snap2 = publisher.onOsmAndSample(sample.copy())
+        assertEquals(1, snap2.frame.seq)
+        assertEquals(1, sentFrames.size)
+        assertEquals(1, sentFrames.single().seq)
     }
 }

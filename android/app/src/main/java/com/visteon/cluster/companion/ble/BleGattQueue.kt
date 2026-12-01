@@ -23,6 +23,7 @@ class BleGattQueue internal constructor(
     private val scheduler: TimeoutScheduler,
     private val timeoutMs: Long = BleConstants.GATT_OP_TIMEOUT_MS,
     private val onWriteOutcome: (WriteOutcome) -> Unit = {},
+    private val onDescriptorOutcome: (DescriptorWriteOutcome) -> Unit = {},
     private val onTimeoutRecovery: (Operation, Long) -> Unit = { _, _ -> },
     private val onLog: (String) -> Unit = {}
 ) {
@@ -33,6 +34,7 @@ class BleGattQueue internal constructor(
         scheduler = HandlerTimeoutScheduler(handler),
         timeoutMs = BleConstants.GATT_OP_TIMEOUT_MS,
         onWriteOutcome = {},
+        onDescriptorOutcome = {},
         onTimeoutRecovery = { _, _ -> },
         onLog = onLog
     )
@@ -89,6 +91,23 @@ class BleGattQueue internal constructor(
         ) : WriteOutcome()
     }
 
+    sealed class DescriptorWriteOutcome {
+        abstract val operation: Operation.WriteDescriptor
+        abstract val sessionId: Long
+
+        data class Acknowledged(
+            override val operation: Operation.WriteDescriptor,
+            override val sessionId: Long
+        ) : DescriptorWriteOutcome()
+
+        data class Failed(
+            override val operation: Operation.WriteDescriptor,
+            override val sessionId: Long,
+            val status: Int?,
+            val reason: String
+        ) : DescriptorWriteOutcome()
+    }
+
     sealed class Operation(
         val kind: OpKind,
         val targetUuid: UUID,
@@ -135,17 +154,28 @@ class BleGattQueue internal constructor(
             targetUuid: UUID,
             val payload: ByteArray,
             val label: String = "cccd",
-            val descriptor: BluetoothGattDescriptor? = null
+            val descriptor: BluetoothGattDescriptor? = null,
+            val attempt: Int = 1
         ) : Operation(OpKind.WRITE_DESC, targetUuid) {
             constructor(
                 descriptor: BluetoothGattDescriptor,
                 payload: ByteArray,
-                label: String = "cccd"
+                label: String = "cccd",
+                attempt: Int = 1
             ) : this(
                 targetUuid = descriptor.characteristic.uuid,
                 payload = payload,
                 label = label,
-                descriptor = descriptor
+                descriptor = descriptor,
+                attempt = attempt
+            )
+
+            fun retry(): WriteDescriptor = WriteDescriptor(
+                targetUuid = targetUuid,
+                payload = payload,
+                label = label,
+                descriptor = descriptor,
+                attempt = attempt + 1
             )
         }
 
@@ -165,6 +195,7 @@ class BleGattQueue internal constructor(
     private var activeSessionId: Long = 0L
     private var nextSessionId: Long = 1L
     private var nextOpToken: Long = 1L
+    @Volatile
     private var sessionWedged: Boolean = false
 
     private val timeoutRunnable = Runnable {
@@ -251,6 +282,20 @@ class BleGattQueue internal constructor(
             return onCharacteristicWrite(sessionId, uuid, status)?.operation
         }
         val current = matchAndComplete(sessionId, kind, uuid) ?: return null
+        if (kind == OpKind.WRITE_DESC) {
+            val descOp = current.operation as Operation.WriteDescriptor
+            val outcome = if (status == STATUS_SUCCESS) {
+                DescriptorWriteOutcome.Acknowledged(descOp, current.sessionId)
+            } else {
+                DescriptorWriteOutcome.Failed(
+                    operation = descOp,
+                    sessionId = current.sessionId,
+                    status = status,
+                    reason = "status=$status"
+                )
+            }
+            onDescriptorOutcome(outcome)
+        }
         drainNext()
         return current.operation
     }
@@ -315,6 +360,15 @@ class BleGattQueue internal constructor(
             if (next is Operation.WriteCharacteristic) {
                 onWriteOutcome(
                     WriteOutcome.Failed(
+                        operation = next,
+                        sessionId = sessionId,
+                        status = outcome.status,
+                        reason = outcome.reason
+                    )
+                )
+            } else if (next is Operation.WriteDescriptor) {
+                onDescriptorOutcome(
+                    DescriptorWriteOutcome.Failed(
                         operation = next,
                         sessionId = sessionId,
                         status = outcome.status,

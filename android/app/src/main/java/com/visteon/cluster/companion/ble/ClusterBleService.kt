@@ -42,12 +42,13 @@ import java.util.WeakHashMap
  */
 internal class NavStatePublisher(
     private val navCoordinator: NavSourceCoordinator = NavSourceCoordinator(),
-    private val sendNavFrame: (NavFrame) -> Unit
+    private val sendNavFrame: (NavFrame) -> Boolean
 ) {
     private val _navState = MutableStateFlow(navCoordinator.snapshot())
     val navState: StateFlow<NavUiSnapshot> = _navState.asStateFlow()
 
     private var lastConnectionState = ConnectionState.DISCONNECTED
+    private var pendingUnsentFrame = false
 
     fun snapshot(): NavUiSnapshot = navCoordinator.snapshot()
 
@@ -82,8 +83,8 @@ internal class NavStatePublisher(
 
         if (becameReady) {
             val currentFrame = navCoordinator.snapshot().frame
-            if (currentFrame.status != NavStatus.IDLE) {
-                sendNavFrame(currentFrame)
+            if (currentFrame.status != NavStatus.IDLE || pendingUnsentFrame) {
+                pendingUnsentFrame = !sendNavFrame(currentFrame)
             }
         }
     }
@@ -95,8 +96,11 @@ internal class NavStatePublisher(
         val frame = navCoordinator.mutate()
         val snap = navCoordinator.snapshot()
         _navState.value = snap
-        if (sendToBle && frame != null) {
-            sendNavFrame(frame)
+        if (sendToBle) {
+            val toSend = frame ?: if (pendingUnsentFrame) snap.frame else null
+            if (toSend != null) {
+                pendingUnsentFrame = !sendNavFrame(toSend)
+            }
         }
         return snap
     }
@@ -119,6 +123,7 @@ class ClusterBleService : Service() {
     private var isForegroundActive = false
     private var hasActiveBleSession = false
     private var lastNotificationBody: String? = null
+    private var lastStartId = 0
 
     val bleState: StateFlow<ClusterBleUiState> get() = bleManager.state
     val navState: StateFlow<NavUiSnapshot> get() = navPublisher.navState
@@ -167,7 +172,7 @@ class ClusterBleService : Service() {
                     if (hasActiveBleSession) {
                         hasActiveBleSession = false
                         stopForegroundCompat()
-                        stopSelf()
+                        stopSelfCompat()
                     }
                 }
             }
@@ -175,16 +180,21 @@ class ClusterBleService : Service() {
     }
 
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
+        lastStartId = startId
         when (intent?.action) {
             ACTION_SCAN_AND_CONNECT -> {
-                promoteToForegroundIfPermitted()
-                if (BlePermissions.hasBlePermissions(this) && bleManager.isBluetoothEnabled()) {
+                val promoted = promoteToForegroundIfPermitted()
+                if (promoted &&
+                    BlePermissions.hasBlePermissions(this) &&
+                    BlePermissions.isLocationEnabledForBle(this) &&
+                    bleManager.isBluetoothEnabled()
+                ) {
                     bleManager.startScanAndConnect()
                 }
                 if (bleManager.state.value.connectionState == ConnectionState.DISCONNECTED) {
                     hasActiveBleSession = false
                     stopForegroundCompat()
-                    stopSelf()
+                    stopSelfCompat()
                 }
             }
             ACTION_DISCONNECT -> {
@@ -211,7 +221,7 @@ class ClusterBleService : Service() {
         pauseDemoRoute()
         bleManager.disconnect()
         stopForegroundCompat()
-        stopSelf()
+        stopSelfCompat()
     }
 
     fun refreshTelemetry() {
@@ -232,7 +242,7 @@ class ClusterBleService : Service() {
 
     fun reconnectOsmAnd() {
         if (navPublisher.snapshot().sourceMode == NavSourceMode.OSMAND) {
-            osmAndClient.connect()
+            osmAndClient.connect(forceRebind = true)
         }
     }
 
@@ -270,12 +280,15 @@ class ClusterBleService : Service() {
         navPublisher.resetDemoToIdle()
     }
 
-    private fun promoteToForegroundIfPermitted() {
-        if (isForegroundActive || !BlePermissions.hasConnectPermission(this)) {
-            return
+    private fun promoteToForegroundIfPermitted(): Boolean {
+        if (isForegroundActive) {
+            return true
+        }
+        if (!BlePermissions.hasConnectPermission(this)) {
+            return false
         }
         val notification = buildNotification(bleManager.state.value)
-        try {
+        return try {
             if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.UPSIDE_DOWN_CAKE) {
                 startForeground(
                     NOTIFICATION_ID,
@@ -286,8 +299,18 @@ class ClusterBleService : Service() {
                 startForeground(NOTIFICATION_ID, notification)
             }
             isForegroundActive = true
+            true
         } catch (_: Exception) {
             isForegroundActive = false
+            false
+        }
+    }
+
+    private fun stopSelfCompat() {
+        if (lastStartId != 0) {
+            stopSelfResult(lastStartId)
+        } else {
+            stopSelf()
         }
     }
 

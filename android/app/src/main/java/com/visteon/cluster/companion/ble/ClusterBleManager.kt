@@ -129,14 +129,17 @@ class ClusterBleManager internal constructor(
     private val gattQueue = BleGattQueue(
         scheduler = platform.timeoutScheduler,
         onWriteOutcome = { outcome -> handleWriteOutcome(outcome) },
+        onDescriptorOutcome = { outcome -> handleDescriptorOutcome(outcome) },
         onTimeoutRecovery = { op, sessionId -> handleGattTimeout(op, sessionId) },
         onLog = { msg -> appendLog(msg) }
     )
 
     private var isScanning = false
     private var discoveryStarted = false
+    @Volatile
     private var activeLink: GattLinkHandle? = null
     private var activeSessionId: Long = 0L
+    @Volatile
     private var hasNavChar = false
     private var hasTelemetryChar = false
     private var hasBatteryChar = false
@@ -155,12 +158,38 @@ class ClusterBleManager internal constructor(
         }
     }
 
+    private val connectTimeoutRunnable = Runnable {
+        val link = activeLink
+        if (link != null && _state.value.connectionState == ConnectionState.CONNECTING) {
+            recoverFromTimeout("GATT connect timeout")
+        }
+    }
+
+    private val mtuTimeoutRunnable = Runnable {
+        val link = activeLink
+        if (link != null && _state.value.connectionState == ConnectionState.DISCOVERING && !discoveryStarted) {
+            appendLog("MTU request timed out; discovering services with MTU ${_state.value.negotiatedMtu}")
+            safeDiscoverServices(link)
+        }
+    }
+
+    private val discoverTimeoutRunnable = Runnable {
+        val link = activeLink
+        if (link != null && _state.value.connectionState == ConnectionState.DISCOVERING) {
+            recoverFromTimeout("GATT service discovery timeout")
+        }
+    }
+
     private val gattLinkListener = object : GattLinkListener {
         override fun onConnected(link: GattLinkHandle) {
             if (link !== activeLink) {
                 link.close()
                 return
             }
+            if (_state.value.connectionState != ConnectionState.CONNECTING) {
+                return
+            }
+            platform.removeCallbacks(connectTimeoutRunnable)
             _state.update {
                 it.copy(
                     connectionState = ConnectionState.DISCOVERING,
@@ -173,7 +202,9 @@ class ClusterBleManager internal constructor(
             } catch (_: SecurityException) {
                 false
             }
-            if (!mtuRequested) {
+            if (mtuRequested) {
+                platform.postDelayed(BleConstants.MTU_TIMEOUT_MS, mtuTimeoutRunnable)
+            } else {
                 appendLog("requestMtu unavailable; discovering services directly")
                 safeDiscoverServices(link)
             }
@@ -195,6 +226,7 @@ class ClusterBleManager internal constructor(
 
         override fun onMtuChanged(link: GattLinkHandle, mtu: Int, status: Int) {
             if (link !== activeLink) return
+            platform.removeCallbacks(mtuTimeoutRunnable)
             if (status == BleGattQueue.STATUS_SUCCESS) {
                 _state.update { it.copy(negotiatedMtu = mtu) }
                 appendLog("MTU updated: $mtu bytes (max ATT payload ${mtu - 3} B)")
@@ -208,6 +240,8 @@ class ClusterBleManager internal constructor(
 
         override fun onServicesDiscovered(link: GattLinkHandle, status: Int) {
             if (link !== activeLink) return
+            if (_state.value.connectionState != ConnectionState.DISCOVERING) return
+            platform.removeCallbacks(discoverTimeoutRunnable)
             if (status != BleGattQueue.STATUS_SUCCESS) {
                 val reason = "Service discovery failed (status=$status)"
                 appendLog(reason)
@@ -293,21 +327,12 @@ class ClusterBleManager internal constructor(
             status: Int
         ) {
             if (link !== activeLink) return
-            val completed = gattQueue.onOperationCompleted(
+            gattQueue.onOperationCompleted(
                 sessionId = activeSessionId,
                 kind = BleGattQueue.OpKind.WRITE_DESC,
                 uuid = charUuid,
                 status = status
-            ) ?: return
-            if (completed !is BleGattQueue.Operation.WriteDescriptor) return
-
-            consecutiveTimeoutRecoveries = 0
-            val charTag = charUuid.toString().take(8)
-            if (status == BleGattQueue.STATUS_SUCCESS) {
-                appendLog("Notifications enabled for $charTag")
-            } else {
-                appendLog("CCCD write failed for $charTag (status=$status)")
-            }
+            )
         }
     }
 
@@ -321,7 +346,7 @@ class ClusterBleManager internal constructor(
     }
 
     fun disconnect() {
-        platform.postMain {
+        platform.runOnMain {
             consecutiveTimeoutRecoveries = 0
             stopScanInternal()
             closeActiveGatt("Disconnected by user")
@@ -352,18 +377,20 @@ class ClusterBleManager internal constructor(
             return false
         }
 
-        val maxAttPayload = (_state.value.negotiatedMtu - 3).coerceAtLeast(NavProtocol.HEADER_SIZE)
-        val payload = NavProtocol.encode(frame, maxAttPayload)
-        platform.postMain {
+        var result = true
+        platform.runOnMain {
             if (
                 _state.value.connectionState != ConnectionState.READY ||
                 activeLink == null ||
                 !hasNavChar ||
                 gattQueue.isSessionWedged()
             ) {
-                return@postMain
+                result = false
+                return@runOnMain
             }
-            gattQueue.enqueue(
+            val maxAttPayload = (_state.value.negotiatedMtu - 3).coerceAtLeast(NavProtocol.HEADER_SIZE)
+            val payload = NavProtocol.encode(frame, maxAttPayload)
+            result = gattQueue.enqueue(
                 BleGattQueue.Operation.WriteCharacteristic(
                     targetUuid = BleConstants.NAV_FRAME_CHAR_UUID,
                     payload = payload,
@@ -374,11 +401,11 @@ class ClusterBleManager internal constructor(
                 )
             )
         }
-        return true
+        return result
     }
 
     fun shutdown() {
-        platform.postMain {
+        platform.runOnMain {
             consecutiveTimeoutRecoveries = 0
             stopScanInternal()
             closeActiveGatt("Service stopped")
@@ -417,6 +444,7 @@ class ClusterBleManager internal constructor(
                     connectDeviceInternal(device, name ?: BleConstants.DEVICE_NAME, rssi)
                 },
                 onFailed = { errorCode ->
+                    if (!isScanning) return@startScan
                     stopScanInternal()
                     _state.update {
                         it.copy(
@@ -490,26 +518,70 @@ class ClusterBleManager internal constructor(
         }
     }
 
+    private fun handleDescriptorOutcome(outcome: BleGattQueue.DescriptorWriteOutcome) {
+        if (outcome.sessionId != activeSessionId) {
+            return
+        }
+        val charTag = outcome.operation.targetUuid.toString().take(8)
+        when (outcome) {
+            is BleGattQueue.DescriptorWriteOutcome.Acknowledged -> {
+                consecutiveTimeoutRecoveries = 0
+                appendLog("Notifications enabled for $charTag")
+            }
+
+            is BleGattQueue.DescriptorWriteOutcome.Failed -> {
+                if (outcome.status != null) {
+                    consecutiveTimeoutRecoveries = 0
+                }
+                if (outcome.operation.attempt < MAX_CCCD_WRITE_ATTEMPTS) {
+                    val retryOp = outcome.operation.retry()
+                    appendLog(
+                        "CCCD write failed for $charTag (${outcome.reason}); " +
+                            "retrying (${retryOp.attempt}/$MAX_CCCD_WRITE_ATTEMPTS)"
+                    )
+                    gattQueue.enqueue(retryOp)
+                } else {
+                    appendLog(
+                        "CCCD write failed for $charTag (${outcome.reason}) " +
+                            "after $MAX_CCCD_WRITE_ATTEMPTS attempts; notifications degraded"
+                    )
+                    _state.update { current ->
+                        if (current.connectionState == ConnectionState.READY) {
+                            current.copy(
+                                statusMessage = "Ready (MTU ${current.negotiatedMtu}, notifications degraded)"
+                            )
+                        } else {
+                            current
+                        }
+                    }
+                }
+            }
+        }
+    }
+
     private fun handleGattTimeout(op: BleGattQueue.Operation, sessionId: Long) {
         if (sessionId != activeSessionId || activeLink == null) {
             return
         }
+        recoverFromTimeout("GATT timeout on ${op.targetUuid.toString().take(8)}")
+    }
+
+    private fun recoverFromTimeout(reason: String) {
         stopScanInternal()
         detachAndCloseLink()
 
         consecutiveTimeoutRecoveries += 1
-        appendLog(
-            "Recovering from GATT timeout on ${op.targetUuid.toString().take(8)} " +
-                "(attempt $consecutiveTimeoutRecoveries/$MAX_CONSECUTIVE_TIMEOUT_RECOVERIES)"
-        )
-
         if (consecutiveTimeoutRecoveries > MAX_CONSECUTIVE_TIMEOUT_RECOVERIES) {
-            val reason = "GATT timeout recovery paused after $MAX_CONSECUTIVE_TIMEOUT_RECOVERIES attempts"
-            appendLog(reason)
-            closeActiveGatt(reason)
+            val pausedReason = "GATT timeout recovery paused after $MAX_CONSECUTIVE_TIMEOUT_RECOVERIES attempts"
+            appendLog(pausedReason)
+            closeActiveGatt(pausedReason)
             return
         }
 
+        appendLog(
+            "Recovering from $reason " +
+                "(attempt $consecutiveTimeoutRecoveries/$MAX_CONSECUTIVE_TIMEOUT_RECOVERIES)"
+        )
         startScanInternal()
     }
 
@@ -538,7 +610,13 @@ class ClusterBleManager internal constructor(
         }
         appendLog("Connecting GATT to $name (${device.address})")
 
-        val link = platform.connectGatt(device, gattLinkListener)
+        val link = try {
+            platform.connectGatt(device, gattLinkListener)
+        } catch (sec: SecurityException) {
+            appendLog("connectGatt() security error: ${sec.message}")
+            closeActiveGatt("Bluetooth connect permission error")
+            return
+        }
         if (link == null) {
             closeActiveGatt("connectGatt returned null")
             return
@@ -546,15 +624,19 @@ class ClusterBleManager internal constructor(
         discoveryStarted = false
         activeLink = link
         activeSessionId = gattQueue.attachSession(link)
+        platform.postDelayed(BleConstants.CONNECT_TIMEOUT_MS, connectTimeoutRunnable)
     }
 
     private fun safeDiscoverServices(link: GattLinkHandle) {
+        platform.removeCallbacks(mtuTimeoutRunnable)
         discoveryStarted = true
         try {
             if (!platform.hasConnectPermission() || !link.discoverServices()) {
                 appendLog("discoverServices() failed to start")
                 closeActiveGatt("Service discovery failed to start")
+                return
             }
+            platform.postDelayed(BleConstants.DISCOVER_TIMEOUT_MS, discoverTimeoutRunnable)
         } catch (sec: SecurityException) {
             appendLog("discoverServices() security error: ${sec.message}")
             closeActiveGatt("Service discovery permission error")
@@ -599,7 +681,11 @@ class ClusterBleManager internal constructor(
             }
 
             BleConstants.BATTERY_LEVEL_CHAR_UUID -> {
-                val pct = TelemetryProtocol.decodeBatteryLevelPct(bytes) ?: return
+                val pct = TelemetryProtocol.decodeBatteryLevelPct(bytes)
+                if (pct == null) {
+                    appendLog("$tag BAS 0x2A19 invalid length (${bytes.size} B)")
+                    return
+                }
                 _state.update {
                     it.copy(
                         batteryServicePct = pct,
@@ -611,7 +697,14 @@ class ClusterBleManager internal constructor(
         }
     }
 
+    private fun cancelPhaseTimeouts() {
+        platform.removeCallbacks(connectTimeoutRunnable)
+        platform.removeCallbacks(mtuTimeoutRunnable)
+        platform.removeCallbacks(discoverTimeoutRunnable)
+    }
+
     private fun detachAndCloseLink() {
+        cancelPhaseTimeouts()
         activeSessionId = gattQueue.attachSession(null)
         discoveryStarted = false
         val oldLink = activeLink
@@ -623,6 +716,7 @@ class ClusterBleManager internal constructor(
     }
 
     private fun closeActiveGatt(statusMessage: String) {
+        stopScanInternal()
         detachAndCloseLink()
         _state.update {
             it.copy(
@@ -710,7 +804,9 @@ class ClusterBleManager internal constructor(
 
             val callback = object : ScanCallback() {
                 override fun onScanResult(callbackType: Int, result: ScanResult) {
+                    val self = this
                     mainHandler.post {
+                        if (activeScanCallback !== self) return@post
                         val device = result.device ?: return@post
                         val name = safeDeviceName(device, result)
                         val advertisedUuids = result.scanRecord?.serviceUuids.orEmpty()
@@ -724,7 +820,9 @@ class ClusterBleManager internal constructor(
                 }
 
                 override fun onScanFailed(errorCode: Int) {
+                    val self = this
                     mainHandler.post {
+                        if (activeScanCallback !== self) return@post
                         onFailed(errorCode)
                     }
                 }
@@ -763,6 +861,8 @@ class ClusterBleManager internal constructor(
                         val current = handle ?: return@post
                         if (newState == BluetoothProfile.STATE_CONNECTED && status == BluetoothGatt.GATT_SUCCESS) {
                             listener.onConnected(current)
+                        } else if (newState == BluetoothProfile.STATE_CONNECTING && status == BluetoothGatt.GATT_SUCCESS) {
+                            // Transient connecting event; wait for CONNECTED or DISCONNECTED.
                         } else {
                             listener.onDisconnected(current, status)
                         }
@@ -860,12 +960,16 @@ class ClusterBleManager internal constructor(
                 }
             }
 
-            val gatt = androidDevice.connectGatt(
-                appContext,
-                false,
-                gattCallback,
-                BluetoothDevice.TRANSPORT_LE
-            ) ?: return null
+            val gatt = try {
+                androidDevice.connectGatt(
+                    appContext,
+                    false,
+                    gattCallback,
+                    BluetoothDevice.TRANSPORT_LE
+                )
+            } catch (_: SecurityException) {
+                null
+            } ?: return null
             handle = AndroidGattLinkHandle(appContext, gatt)
             return handle
         }
@@ -897,6 +1001,7 @@ class ClusterBleManager internal constructor(
         private var navChar: BluetoothGattCharacteristic? = null
         private var telemetryChar: BluetoothGattCharacteristic? = null
         private var batteryChar: BluetoothGattCharacteristic? = null
+        private var closed = false
 
         private val session = BleGattQueue.AndroidGattSession(
             gatt = gatt,
@@ -953,6 +1058,8 @@ class ClusterBleManager internal constructor(
 
         @SuppressLint("MissingPermission")
         override fun close() {
+            if (closed) return
+            closed = true
             try {
                 if (BlePermissions.hasConnectPermission(appContext)) {
                     gatt.disconnect()
@@ -975,5 +1082,6 @@ class ClusterBleManager internal constructor(
 
     companion object {
         internal const val MAX_CONSECUTIVE_TIMEOUT_RECOVERIES = 3
+        internal const val MAX_CCCD_WRITE_ATTEMPTS = 3
     }
 }

@@ -56,8 +56,18 @@ class TelemetryProtocolTest {
         assertEquals(85, TelemetryProtocol.decodeBatteryLevelPct(byteArrayOf(85)))
         assertEquals(100, TelemetryProtocol.decodeBatteryLevelPct(byteArrayOf(150.toByte())))
         assertNull(TelemetryProtocol.decodeBatteryLevelPct(ByteArray(0)))
+        assertNull(TelemetryProtocol.decodeBatteryLevelPct(byteArrayOf(50, 0)))
         assertNull(TelemetryProtocol.decodeClusterTelemetry(ByteArray(7)))
         assertNull(TelemetryProtocol.decodeClusterTelemetry(ByteArray(9)))
+    }
+
+    @Test
+    fun `formats unknown flag bits as hex alongside known flags`() {
+        val unknownOnly = ClusterTelemetry(12500, 80, 3000, 60, flags = 0x80)
+        assertEquals("0x80", unknownOnly.formatFlags())
+
+        val combined = ClusterTelemetry(11200, 10, 3000, 60, flags = 0x81)
+        assertEquals("LOW_BATT|0x80", combined.formatFlags())
     }
 
     @Test

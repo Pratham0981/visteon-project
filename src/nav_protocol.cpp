@@ -39,24 +39,27 @@ DecodeError decode(const uint8_t* data, size_t len, NavState& out) {
                   (static_cast<uint16_t>(data[10]) << 8);
     out.rem_dist_100m = static_cast<uint16_t>(data[11]) |
                         (static_cast<uint16_t>(data[12]) << 8);
-    out.street_len = streetLen;
     std::memset(out.street, 0, sizeof(out.street));
 
-    // Sanitize ASCII control bytes and replace malformed UTF-8 sequences so UI tasks get clean UTF-8.
+    // Sanitize C0/C1 control bytes and replace malformed UTF-8 sequences so UI tasks get clean UTF-8.
     uint8_t i = 0;
+    uint8_t outLen = 0;
     while (i < streetLen) {
         const uint8_t b0 = data[kHeaderSize + i];
         if (b0 < 0x80U) {
-            out.street[i] = (b0 < 0x20U || b0 == 0x7FU) ? ' ' : static_cast<char>(b0);
+            out.street[outLen++] = (b0 < 0x20U || b0 == 0x7FU) ? ' ' : static_cast<char>(b0);
             ++i;
             continue;
         }
 
         auto isCont = [](uint8_t b) { return (b & 0xC0U) == 0x80U; };
         uint8_t seqLen = 0;
+        bool isC1Control = false;
         if (b0 >= 0xC2U && b0 <= 0xDFU && i + 1 < streetLen) {
-            if (isCont(data[kHeaderSize + i + 1])) {
+            const uint8_t b1 = data[kHeaderSize + i + 1];
+            if (isCont(b1)) {
                 seqLen = 2;
+                isC1Control = (b0 == 0xC2U && b1 >= 0x80U && b1 <= 0x9FU);
             }
         } else if (b0 >= 0xE0U && b0 <= 0xEFU && i + 2 < streetLen) {
             const uint8_t b1 = data[kHeaderSize + i + 1];
@@ -77,17 +80,22 @@ DecodeError decode(const uint8_t* data, size_t len, NavState& out) {
             }
         }
 
-        if (seqLen > 0) {
+        if (isC1Control) {
+            out.street[outLen++] = ' ';
+            i = static_cast<uint8_t>(i + seqLen);
+        } else if (seqLen > 0) {
             for (uint8_t k = 0; k < seqLen; ++k) {
-                out.street[i + k] = static_cast<char>(data[kHeaderSize + i + k]);
+                out.street[outLen + k] = static_cast<char>(data[kHeaderSize + i + k]);
             }
+            outLen = static_cast<uint8_t>(outLen + seqLen);
             i = static_cast<uint8_t>(i + seqLen);
         } else {
-            out.street[i] = '?';
+            out.street[outLen++] = '?';
             ++i;
         }
     }
-    out.street[streetLen] = '\0';
+    out.street_len = outLen;
+    out.street[outLen] = '\0';
     return DecodeError::OK;
 }
 

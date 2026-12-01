@@ -2,12 +2,15 @@ package com.visteon.cluster.companion
 
 import android.bluetooth.BluetoothAdapter
 import android.content.ActivityNotFoundException
+import android.content.BroadcastReceiver
 import android.content.ComponentName
 import android.content.Context
 import android.content.Intent
+import android.content.IntentFilter
 import android.content.ServiceConnection
 import android.os.Bundle
 import android.os.IBinder
+import android.provider.Settings
 import android.view.View
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.appcompat.app.AppCompatActivity
@@ -46,7 +49,16 @@ class MainActivity : AppCompatActivity() {
 
     private var bleService: ClusterBleService? = null
     private var isBound = false
+    private var isBtReceiverRegistered = false
     private var collectorJob: Job? = null
+
+    private val bluetoothStateReceiver = object : BroadcastReceiver() {
+        override fun onReceive(context: Context?, intent: Intent?) {
+            if (intent?.action == BluetoothAdapter.ACTION_STATE_CHANGED) {
+                refreshReadinessBanner()
+            }
+        }
+    }
     private var pendingConnectStep = PendingConnectStep.NONE
     private var promptedOptionalPermissions = false
     private var pendingNavSourceMode: NavSourceMode? = null
@@ -103,6 +115,7 @@ class MainActivity : AppCompatActivity() {
 
     private val serviceConnection = object : ServiceConnection {
         override fun onServiceConnected(name: ComponentName?, service: IBinder?) {
+            if (!isBound) return
             val localBinder = service as? ClusterBleService.LocalBinder ?: return
             val boundService = localBinder.getService()
             bleService = boundService
@@ -127,7 +140,8 @@ class MainActivity : AppCompatActivity() {
                 nav.osmAndStatus != OsmAndLinkStatus.BINDING &&
                 (shouldReconnectOsmAnd ||
                     nav.osmAndStatus == OsmAndLinkStatus.PERMISSION_REQUIRED ||
-                    nav.osmAndStatus == OsmAndLinkStatus.DISCONNECTED)
+                    nav.osmAndStatus == OsmAndLinkStatus.DISCONNECTED ||
+                    nav.osmAndStatus == OsmAndLinkStatus.NOT_INSTALLED)
             ) {
                 boundService.reconnectOsmAnd()
             }
@@ -195,6 +209,15 @@ class MainActivity : AppCompatActivity() {
 
     override fun onStart() {
         super.onStart()
+        if (!isBtReceiverRegistered) {
+            ContextCompat.registerReceiver(
+                this,
+                bluetoothStateReceiver,
+                IntentFilter(BluetoothAdapter.ACTION_STATE_CHANGED),
+                ContextCompat.RECEIVER_NOT_EXPORTED
+            )
+            isBtReceiverRegistered = true
+        }
         if (!isBound) {
             val intent = Intent(this, ClusterBleService::class.java)
             isBound = bindService(intent, serviceConnection, Context.BIND_AUTO_CREATE)
@@ -202,9 +225,21 @@ class MainActivity : AppCompatActivity() {
         refreshReadinessBanner()
     }
 
+    override fun onResume() {
+        super.onResume()
+        refreshReadinessBanner()
+    }
+
     override fun onStop() {
         collectorJob?.cancel()
         collectorJob = null
+        if (isBtReceiverRegistered) {
+            try {
+                unregisterReceiver(bluetoothStateReceiver)
+            } catch (_: IllegalArgumentException) {
+            }
+            isBtReceiverRegistered = false
+        }
         if (isBound) {
             unbindService(serviceConnection)
             isBound = false
@@ -217,6 +252,8 @@ class MainActivity : AppCompatActivity() {
         binding.btnGrantPermissions.setOnClickListener {
             if (!BlePermissions.hasBlePermissions(this)) {
                 permissionLauncher.launch(BlePermissions.missingPermissionsForPrompt(this))
+            } else if (!BlePermissions.isLocationEnabledForBle(this)) {
+                openLocationSettings()
             } else if (bleService?.isBluetoothEnabled() == false) {
                 requestEnableBluetooth()
             }
@@ -314,6 +351,11 @@ class MainActivity : AppCompatActivity() {
             return
         }
         val service = bleService ?: return
+        if (!BlePermissions.isLocationEnabledForBle(this)) {
+            pendingConnectStep = PendingConnectStep.NONE
+            openLocationSettings()
+            return
+        }
         if (!service.isBluetoothEnabled()) {
             pendingConnectStep = if (requestEnableBluetooth()) {
                 PendingConnectStep.AWAITING_BLUETOOTH_ENABLE
@@ -322,11 +364,21 @@ class MainActivity : AppCompatActivity() {
             }
             return
         }
+        if (!BlePermissions.hasBlePermissions(this)) {
+            return
+        }
         pendingConnectStep = PendingConnectStep.NONE
         val intent = Intent(this, ClusterBleService::class.java).apply {
             action = ClusterBleService.ACTION_SCAN_AND_CONNECT
         }
         ContextCompat.startForegroundService(this, intent)
+    }
+
+    private fun openLocationSettings() {
+        try {
+            startActivity(Intent(Settings.ACTION_LOCATION_SOURCE_SETTINGS))
+        } catch (_: ActivityNotFoundException) {
+        }
     }
 
     private fun requestEnableBluetooth(): Boolean {
@@ -356,6 +408,7 @@ class MainActivity : AppCompatActivity() {
 
     private fun refreshReadinessBanner() {
         val missingBle = !BlePermissions.hasBlePermissions(this)
+        val locationDisabled = !BlePermissions.isLocationEnabledForBle(this)
         val btDisabled = bleService?.isBluetoothEnabled() == false
 
         when {
@@ -365,6 +418,13 @@ class MainActivity : AppCompatActivity() {
                 binding.tvPermissionBody.text =
                     "Grant Nearby Devices and Notifications permissions to scan and hold the BLE connection."
                 binding.btnGrantPermissions.text = getString(R.string.action_grant_permissions)
+            }
+            locationDisabled -> {
+                binding.cardPermissionBanner.visibility = View.VISIBLE
+                binding.tvPermissionTitle.text = "Location Services Needed"
+                binding.tvPermissionBody.text =
+                    "Enable system Location Services so Android 8–11 can scan for Cluster-BLE."
+                binding.btnGrantPermissions.text = "Enable Location"
             }
             btDisabled -> {
                 binding.cardPermissionBanner.visibility = View.VISIBLE

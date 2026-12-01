@@ -281,6 +281,19 @@ class OsmAndTurnMapperTest {
             seq = 14
         )
         assertEquals("MG Rd", embeddedControls.street)
+
+        val c1Controls = OsmAndTurnMapper.toNavFrame(
+            OsmAndNavSample(
+                routeActive = true,
+                directionDistanceM = 100,
+                directionTurnType = 5,
+                nextTurnTypeCode = "TR",
+                nextTurnName = "\u0080\u0085\u009F",
+                currentTurnName = "Residency\u0085Rd"
+            ),
+            seq = 17
+        )
+        assertEquals("Residency Rd", c1Controls.street)
     }
 
     @Test

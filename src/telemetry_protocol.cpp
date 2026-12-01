@@ -93,7 +93,7 @@ size_t encode(const TelemetryState& state, uint8_t* buf, size_t bufLen) {
     buf[4] = static_cast<uint8_t>((state.fuel_mv >> 8) & 0xFFU);
     buf[5] = fuelPct;
     buf[6] = state.flags;
-    buf[7] = state.rsv;
+    buf[7] = 0;
     return kFrameSize;
 }
 
@@ -104,7 +104,13 @@ void formatFlags(uint8_t flags, char* out, size_t outLen) {
 
     size_t pos = 0;
     auto appendToken = [&](const char* token) {
-        if (pos > 0 && pos + 1 < outLen) {
+        if (token == nullptr || *token == '\0') {
+            return;
+        }
+        if (pos > 0) {
+            if (pos + 2 >= outLen) {
+                return;
+            }
             out[pos++] = '|';
         }
         const int written = std::snprintf(out + pos, outLen - pos, "%s", token);
@@ -122,6 +128,14 @@ void formatFlags(uint8_t flags, char* out, size_t outLen) {
     }
     if ((flags & kFlagSimulated) != 0) {
         appendToken("SIM");
+    }
+
+    const uint8_t unknown =
+        static_cast<uint8_t>(flags & ~(kFlagLowBattery | kFlagLowFuel | kFlagSimulated));
+    if (unknown != 0) {
+        char hexBuf[8]{};
+        std::snprintf(hexBuf, sizeof(hexBuf), "0x%02X", unknown);
+        appendToken(hexBuf);
     }
 
     if (pos == 0) {

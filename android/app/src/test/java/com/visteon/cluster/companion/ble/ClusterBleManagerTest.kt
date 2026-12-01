@@ -73,6 +73,8 @@ class ClusterBleManagerTest {
         var connectPermission = true
         var scanStartResult: ClusterBleManager.ScanStartResult = ClusterBleManager.ScanStartResult.Started
         var currentTimeMs = 1_000_000L
+        var deferRunOnMain = false
+        val deferredMainTasks = ArrayDeque<Runnable>()
 
         val delayedTasks = mutableListOf<Pair<Long, Runnable>>()
         var startScanCalls = 0
@@ -96,7 +98,17 @@ class ClusterBleManagerTest {
         override fun nowMs(): Long = currentTimeMs
 
         override fun runOnMain(block: () -> Unit) {
-            block()
+            if (deferRunOnMain) {
+                deferredMainTasks.addLast(Runnable { block() })
+            } else {
+                block()
+            }
+        }
+
+        fun drainMainTasks() {
+            while (deferredMainTasks.isNotEmpty()) {
+                deferredMainTasks.removeFirst().run()
+            }
         }
 
         override fun postMain(block: () -> Unit) {
@@ -319,5 +331,251 @@ class ClusterBleManagerTest {
         assertTrue(finalLink.closed)
         assertEquals(ConnectionState.DISCONNECTED, manager.state.value.connectionState)
         assertFalse(manager.sendNavFrame(navFrame(seq = 100)))
+    }
+
+    @Test
+    fun `connect watchdog closes wedged CONNECTING link and recovers to scan`() {
+        val platform = FakeBlePlatform()
+        val manager = ClusterBleManager(platform)
+
+        manager.startScanAndConnect()
+        platform.activeScanFoundCallback!!.invoke(FakeBleDevice(), BleConstants.DEVICE_NAME, -60)
+        val wedgedLink = platform.createdLinks.last()
+        assertEquals(ConnectionState.CONNECTING, manager.state.value.connectionState)
+
+        assertTrue(platform.fireNextDelayed(BleConstants.CONNECT_TIMEOUT_MS))
+        assertTrue(wedgedLink.closed)
+        assertEquals(ConnectionState.SCANNING, manager.state.value.connectionState)
+        assertEquals(2, platform.startScanCalls)
+        assertTrue(manager.state.value.logs.any { it.contains("GATT connect timeout") })
+    }
+
+    @Test
+    fun `mtu watchdog falls back to service discovery with default MTU 23 and reaches READY`() {
+        val platform = FakeBlePlatform()
+        val manager = ClusterBleManager(platform)
+
+        manager.startScanAndConnect()
+        platform.activeScanFoundCallback!!.invoke(FakeBleDevice(), BleConstants.DEVICE_NAME, -55)
+        val link = platform.createdLinks.last()
+        val listener = platform.lastGattListener!!
+
+        listener.onConnected(link)
+        assertEquals(ConnectionState.DISCOVERING, manager.state.value.connectionState)
+        assertEquals(1, link.requestMtuCalls)
+        assertEquals(0, link.discoverServicesCalls)
+
+        // Fire MTU watchdog before onMtuChanged arrives.
+        assertTrue(platform.fireNextDelayed(BleConstants.MTU_TIMEOUT_MS))
+        assertEquals(1, link.discoverServicesCalls)
+        assertEquals(23, manager.state.value.negotiatedMtu)
+        assertTrue(manager.state.value.logs.any { it.contains("MTU request timed out") })
+
+        // Service discovery completes normally; late onMtuChanged must not re-run discoverServices.
+        listener.onServicesDiscovered(link, BleGattQueue.STATUS_SUCCESS)
+        assertEquals(ConnectionState.READY, manager.state.value.connectionState)
+        listener.onMtuChanged(link, BleConstants.PREFERRED_MTU, BleGattQueue.STATUS_SUCCESS)
+        assertEquals(1, link.discoverServicesCalls)
+    }
+
+    @Test
+    fun `service discovery watchdog closes wedged DISCOVERING link and pauses after max retries`() {
+        val platform = FakeBlePlatform()
+        val manager = ClusterBleManager(platform)
+
+        manager.startScanAndConnect()
+        for (attempt in 1..ClusterBleManager.MAX_CONSECUTIVE_TIMEOUT_RECOVERIES) {
+            platform.activeScanFoundCallback!!.invoke(FakeBleDevice(), BleConstants.DEVICE_NAME, -52)
+            val link = platform.createdLinks.last()
+            val listener = platform.lastGattListener!!
+            listener.onConnected(link)
+            listener.onMtuChanged(link, BleConstants.PREFERRED_MTU, BleGattQueue.STATUS_SUCCESS)
+            assertEquals(ConnectionState.DISCOVERING, manager.state.value.connectionState)
+
+            assertTrue(platform.fireNextDelayed(BleConstants.DISCOVER_TIMEOUT_MS))
+            assertTrue(link.closed)
+            assertEquals(ConnectionState.SCANNING, manager.state.value.connectionState)
+        }
+
+        // Next discovery timeout exceeds MAX_CONSECUTIVE_TIMEOUT_RECOVERIES and stops looping.
+        platform.activeScanFoundCallback!!.invoke(FakeBleDevice(), BleConstants.DEVICE_NAME, -52)
+        val finalLink = platform.createdLinks.last()
+        val finalListener = platform.lastGattListener!!
+        finalListener.onConnected(finalLink)
+        finalListener.onMtuChanged(finalLink, BleConstants.PREFERRED_MTU, BleGattQueue.STATUS_SUCCESS)
+        assertTrue(platform.fireNextDelayed(BleConstants.DISCOVER_TIMEOUT_MS))
+        assertTrue(finalLink.closed)
+        assertEquals(ConnectionState.DISCONNECTED, manager.state.value.connectionState)
+        assertTrue(manager.state.value.logs.any { it.contains("GATT timeout recovery paused") })
+        assertTrue(manager.state.value.logs.none { it.contains("attempt 4/3") })
+    }
+
+    @Test
+    fun `late onScanFailed during CONNECTING READY or after disconnect is ignored`() {
+        val platform = FakeBlePlatform()
+        val manager = ClusterBleManager(platform)
+
+        manager.startScanAndConnect()
+        val staleOnFailed = platform.activeScanFailedCallback!!
+        platform.activeScanFoundCallback!!.invoke(FakeBleDevice(), BleConstants.DEVICE_NAME, -55)
+        val link = platform.createdLinks.last()
+        assertEquals(ConnectionState.CONNECTING, manager.state.value.connectionState)
+
+        // Late onScanFailed arriving during CONNECTING must be ignored.
+        staleOnFailed(2)
+        assertEquals(ConnectionState.CONNECTING, manager.state.value.connectionState)
+        assertFalse(link.closed)
+
+        // Advance to READY and fire late onScanFailed again.
+        val listener = platform.lastGattListener!!
+        listener.onConnected(link)
+        listener.onMtuChanged(link, BleConstants.PREFERRED_MTU, BleGattQueue.STATUS_SUCCESS)
+        listener.onServicesDiscovered(link, BleGattQueue.STATUS_SUCCESS)
+        assertEquals(ConnectionState.READY, manager.state.value.connectionState)
+
+        staleOnFailed(2)
+        assertEquals(ConnectionState.READY, manager.state.value.connectionState)
+        assertFalse(link.closed)
+
+        // User disconnect followed by late onScanFailed keeps user disconnect reason.
+        manager.disconnect()
+        staleOnFailed(2)
+        assertEquals(ConnectionState.DISCONNECTED, manager.state.value.connectionState)
+        assertEquals("Disconnected by user", manager.state.value.statusMessage)
+    }
+
+    @Test
+    fun `bluetooth off mid-scan and connectGatt SecurityException recover cleanly`() {
+        val platform = FakeBlePlatform()
+        val manager = ClusterBleManager(platform)
+
+        // Disable BT while scan is active and invoke startScanAndConnect() -> clears isScanning.
+        manager.startScanAndConnect()
+        assertEquals(ConnectionState.SCANNING, manager.state.value.connectionState)
+        platform.bluetoothEnabled = false
+        manager.startScanAndConnect()
+        assertEquals(ConnectionState.DISCONNECTED, manager.state.value.connectionState)
+        assertEquals(1, platform.stopScanCalls)
+
+        // Re-enable BT -> startScanAndConnect() resumes scanning cleanly.
+        platform.bluetoothEnabled = true
+        manager.startScanAndConnect()
+        assertEquals(ConnectionState.SCANNING, manager.state.value.connectionState)
+        assertEquals(2, platform.startScanCalls)
+
+        // connectGatt throwing SecurityException transitions cleanly to DISCONNECTED.
+        platform.nextGattLinkFactory = { throw SecurityException("BLUETOOTH_CONNECT revoked") }
+        platform.activeScanFoundCallback!!.invoke(FakeBleDevice(), BleConstants.DEVICE_NAME, -55)
+        assertEquals(ConnectionState.DISCONNECTED, manager.state.value.connectionState)
+        assertEquals("Bluetooth connect permission error", manager.state.value.statusMessage)
+    }
+
+    @Test
+    fun `sendNavFrame encodes on main thread against current negotiatedMtu after fallback`() {
+        val platform = FakeBlePlatform()
+        val manager = ClusterBleManager(platform)
+
+        // Connect with MTU 256.
+        val link1 = connectToReady(platform, manager)
+        assertEquals(256, manager.state.value.negotiatedMtu)
+
+        // Defer runOnMain to simulate caller thread calling sendNavFrame just before MTU 23 fallback.
+        platform.deferRunOnMain = true
+        val longStreet = "Very Long Street Name Exceeding Twenty Byte ATT Payload Limit"
+        assertTrue(manager.sendNavFrame(navFrame(seq = 5, street = longStreet)))
+
+        // Disconnect and reconnect on link2 using MTU fallback (23 bytes -> 20 B ATT payload).
+        val listener = platform.lastGattListener!!
+        listener.onDisconnected(link1, BleGattQueue.STATUS_SUCCESS)
+        platform.deferRunOnMain = false
+        manager.startScanAndConnect()
+        platform.activeScanFoundCallback!!.invoke(FakeBleDevice(), BleConstants.DEVICE_NAME, -55)
+        val link2 = platform.createdLinks.last()
+        val listener2 = platform.lastGattListener!!
+        listener2.onConnected(link2)
+        platform.fireNextDelayed(BleConstants.MTU_TIMEOUT_MS)
+        listener2.onServicesDiscovered(link2, BleGattQueue.STATUS_SUCCESS)
+        assertEquals(23, manager.state.value.negotiatedMtu)
+
+        // Drain the deferred sendNavFrame runnable now that link2 has MTU 23.
+        platform.drainMainTasks()
+        assertEquals(1, link2.dispatchedOps.size)
+        val sentOp = link2.dispatchedOps.single() as BleGattQueue.Operation.WriteCharacteristic
+        assertTrue(sentOp.payload.size <= 20)
+    }
+
+    @Test
+    fun `duplicate connect or discover ignored and CCCD write retries boundedly`() {
+        val platform = FakeBlePlatform()
+        val manager = ClusterBleManager(platform)
+
+        manager.startScanAndConnect()
+        platform.activeScanFoundCallback!!.invoke(FakeBleDevice(), BleConstants.DEVICE_NAME, -50)
+        val link = platform.createdLinks.last()
+        val listener = platform.lastGattListener!!
+
+        // First onConnected moves CONNECTING -> DISCOVERING; duplicate onConnected is ignored.
+        listener.onConnected(link)
+        assertEquals(1, link.requestMtuCalls)
+        listener.onConnected(link)
+        assertEquals(1, link.requestMtuCalls)
+
+        listener.onMtuChanged(link, BleConstants.PREFERRED_MTU, BleGattQueue.STATUS_SUCCESS)
+
+        // Fake link with Telemetry enabled.
+        val platform2 = FakeBlePlatform()
+        val manager2 = ClusterBleManager(platform2)
+        val telLink = connectToReady(platform2, manager2) {
+            FakeGattLink(hasNav = true, hasTelemetry = true, hasBattery = false)
+        }
+        val telListener = platform2.lastGattListener!!
+
+        // Duplicate onServicesDiscovered after READY must be ignored (no extra read/CCCD ops).
+        telListener.onServicesDiscovered(telLink, BleGattQueue.STATUS_SUCCESS)
+        telListener.onCharacteristicRead(telLink, BleConstants.TELEMETRY_CHAR_UUID, ByteArray(8), BleGattQueue.STATUS_SUCCESS)
+        assertEquals(2, telLink.dispatchedOps.size) // 1 read + 1 initial CCCD write
+
+        // CCCD write fails twice, then succeeds on attempt 3/3.
+        telListener.onDescriptorWrite(telLink, BleConstants.TELEMETRY_CHAR_UUID, 133)
+        assertEquals(3, telLink.dispatchedOps.size)
+        telListener.onDescriptorWrite(telLink, BleConstants.TELEMETRY_CHAR_UUID, 133)
+        assertEquals(4, telLink.dispatchedOps.size)
+        telListener.onDescriptorWrite(telLink, BleConstants.TELEMETRY_CHAR_UUID, BleGattQueue.STATUS_SUCCESS)
+        assertTrue(manager2.state.value.logs.any { it.contains("Notifications enabled") })
+
+        // Test exhaustion with Battery CCCD failing all 3 attempts -> degraded status surfaced.
+        val platform3 = FakeBlePlatform()
+        val manager3 = ClusterBleManager(platform3)
+        val battLink = connectToReady(platform3, manager3) {
+            FakeGattLink(hasNav = true, hasTelemetry = false, hasBattery = true)
+        }
+        val battListener = platform3.lastGattListener!!
+        // Invalid 0x2A19 read length logs warning instead of silently dropping.
+        battListener.onCharacteristicRead(battLink, BleConstants.BATTERY_LEVEL_CHAR_UUID, byteArrayOf(50, 1), BleGattQueue.STATUS_SUCCESS)
+        assertTrue(manager3.state.value.logs.any { it.contains("0x2A19 invalid length") })
+
+        repeat(ClusterBleManager.MAX_CCCD_WRITE_ATTEMPTS) {
+            battListener.onDescriptorWrite(battLink, BleConstants.BATTERY_LEVEL_CHAR_UUID, 133)
+        }
+        assertTrue(manager3.state.value.statusMessage.contains("notifications degraded"))
+        assertTrue(manager3.state.value.logs.any { it.contains("notifications degraded") })
+    }
+
+    @Test
+    fun `disconnect followed immediately by startScanAndConnect runs in FIFO order and shutdown closes synchronously`() {
+        val platform = FakeBlePlatform()
+        val manager = ClusterBleManager(platform)
+        val link1 = connectToReady(platform, manager)
+
+        manager.disconnect()
+        manager.startScanAndConnect()
+
+        assertTrue(link1.closed)
+        assertEquals(ConnectionState.SCANNING, manager.state.value.connectionState)
+
+        val link2 = connectToReady(platform, manager)
+        manager.shutdown()
+        assertTrue(link2.closed)
+        assertEquals(ConnectionState.DISCONNECTED, manager.state.value.connectionState)
     }
 }
