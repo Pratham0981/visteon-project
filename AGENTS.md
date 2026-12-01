@@ -3,7 +3,7 @@
 ## Role & Hardware Split
 - **Purpose:** Develop and verify the Bluetooth LE (FR-3, FR-4, FR-5) subsystem independently on a bench ESP32-S3 before merging into the team's Digital Instrument Cluster firmware.
 - **Bench board (`/dev/ttyACM0`):** `ESP32-S3` (QFN56 rev `v0.2`, `8 MB` Flash, `8 MB` PSRAM, native USB-Serial/JTAG `303a:1001`, BLE MAC `1c:db:d4:44:58:15`), built via PlatformIO env `bench_esp32s3`.
-- **Target board (friend's side):** Waveshare `ESP32-S3-Touch-LCD-5` `Rev 1.1` (`800×480` RGB LCD, touch unused) with `ESP32-S3-WROOM-1` `MCN16R8` (`16 MB` Flash, `8 MB` PSRAM) and external `7Semi ADS1115` 16-bit I2C ADC on `SDA`/`SCL`, targeted via env `target_esp32s3_lcd5`.
+- **Target board (attached for local bring-up):** Waveshare `ESP32-S3-Touch-LCD-5` `Rev 1.1` (`800×480` RGB LCD, touch unused, BLE MAC `dc:b4:d9:26:23:bd`) with `ESP32-S3-WROOM-1` `MCN16R8` (`16 MB` Flash, `8 MB` PSRAM) and external `7Semi ADS1115` 16-bit I2C ADC on `SDA`/`SCL`, targeted via env `target_esp32s3_lcd5`.
 
 ## Non-Obvious Constraints
 - Keep `pioarduino` release `55.03.313` (Arduino Core `3.3.13`, `ESP-IDF 5.5.6`) — Waveshare's `ESP32_Display_Panel` requires Core `3.0.6+`, while official PlatformIO `espressif32` stays on `2.0.17` and `61.04.00` (Core `4.0.0`) is bleeding-edge.
@@ -27,7 +27,7 @@
 - **Security rule:** Never write secrets, tokens, API keys, or `.env` contents into `.bridge/in/`.
 
 ## Context Pointers
-- **`docs/WORK_LOG.md`** — Read at session start or before planning the next step for completed milestones, build metrics, and test outcomes (**Step 1 complete** `addab69`; **Step 2 complete & OTA verified** `7be6e85`; **Step 3 complete & OTA verified** `2c92c4a`/`ddfd769`; **Step 4A complete & OTA verified** `e214f8d` + **Step 4A Hardening** `28e8528`; **Step 4B complete & OTA verified** `19a489e`; **Step 4C complete & OTA verified** `e59095f`, `b933ed5`, `472640d`, `ee849f3`; **Next:** live verification of Task 1–5 audit fixes, then `target_esp32s3_lcd5` `7Semi ADS1115` / `800×480` RGB LCD display integration). Run `./tests/run_host_tests.sh` for host C++ checks.
+- **`docs/WORK_LOG.md`** — Read at session start or before planning the next step for completed milestones, build metrics, and test outcomes (**Step 1 complete** `addab69`; **Step 2 complete & OTA verified** `7be6e85`; **Step 3 complete & OTA verified** `2c92c4a`/`ddfd769`; **Step 4A complete & OTA verified** `e214f8d` + **Step 4A Hardening** `28e8528`; **Step 4B complete & OTA verified** `19a489e`; **Step 4C complete & OTA verified** `e59095f`, `b933ed5`, `472640d`, `ee849f3`; **Step 4D Hardening** `c4875ac`; **Step 5A complete & OTA verified** Waveshare `800×480` RGB LCD + BLE + Android update + live OsmAnd~ streaming; **Next:** `target_esp32s3_lcd5` `7Semi ADS1115` I2C ADC integration on shared `SDA=8`/`SCL=9`). Run `./tests/run_host_tests.sh` for host C++ checks.
 - **`docs/nav_ble_research.md`** — Read before Step 3 / Step 4 for Android BLE rules, planned `Cluster Telemetry` schema, OsmAnd AIDL + demo simulator strategy, and NimBLE `v2.5.2` constraints.
 - **`docs/requirements.md`** — Read when scoping GATT characteristics, FR-1..FR-6, or target hardware constraints (`Android only` locked).
 - **`codebase-memory-mcp` (`home-pratham-Documents-VISTEON_PRoject`)** — Run `manage_adr(mode="get")` and `index_status` for the persisted ADR and code graph.

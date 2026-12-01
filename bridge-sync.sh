@@ -50,7 +50,7 @@ should_exclude_file() {
   base="$(basename "$path")"
 
   case "$path" in
-    .bridge/*|.git/*|.agents/*|.pio/*|.gradle/*|*/.gradle/*|node_modules/*|*/node_modules/*|build/*|*/build/*|dist/*|*/dist/*|target/*|*/target/*|.cxx/*|*/.cxx/*|docs/reports/*)
+    .bridge/*|.git/*|.agents/*|.pio/*|.gradle/*|*/.gradle/*|lib_target/*|node_modules/*|*/node_modules/*|build/*|*/build/*|dist/*|*/dist/*|target/*|*/target/*|.cxx/*|*/.cxx/*|docs/reports/*)
       return 0
       ;;
   esac

@@ -7,6 +7,7 @@
 
 #include "ble_config.h"
 #include "ble_nav_service.h"
+#include "cluster_display.h"
 #include "nav_protocol.h"
 #include "telemetry_protocol.h"
 
@@ -20,6 +21,24 @@ char g_cmdBuf[kSerialCmdBufSize]{};
 size_t g_cmdLen = 0;
 bool g_cmdOverflow = false;
 bool g_bleReady = false;
+char g_bleMacStr[24]{};
+
+void syncDisplay(bool force = false) {
+    if (!cluster_display::isReady()) {
+        return;
+    }
+    cluster_display::ViewState view{};
+    view.ble_ready = g_bleReady;
+    view.ble_connected = g_bleReady && (ble_nav::connectedCount() > 0);
+    view.advertising = g_bleReady && ble_nav::isAdvertising();
+    std::snprintf(view.device_name, sizeof(view.device_name), "%s", ble_cfg::kDeviceName);
+    std::snprintf(view.mac_addr, sizeof(view.mac_addr), "%s", g_bleMacStr);
+    view.nav = g_latestNav;
+    view.tel = g_bleReady ? ble_nav::currentTelemetry() : telemetry_proto::TelemetryState{};
+    view.rx_ok = g_bleReady ? ble_nav::rxValidCount() : 0U;
+    view.tx_ntf = g_bleReady ? ble_nav::txNotifyCount() : 0U;
+    cluster_display::render(view, force);
+}
 
 void logLinkEvent(const ble_nav::LinkEvent& evt) {
     switch (evt.type) {
@@ -362,8 +381,16 @@ void setup() {
 
     Serial.println();
     Serial.println("========================================");
+#if defined(CLUSTER_HAS_LCD) && CLUSTER_HAS_LCD
+    Serial.println("Instrument Cluster - BLE + LCD Target");
+#else
     Serial.println("Instrument Cluster - BLE Subsystem");
+#endif
     Serial.println("========================================");
+
+    if (!cluster_display::init()) {
+        Serial.println("[LCD] WARNING: Display initialization failed; continuing BLE-only.");
+    }
 
     telemetry_proto::TelemetryState initialTel{};
     telemetry_proto::setBatteryPercent(initialTel, 85, true);
@@ -372,8 +399,11 @@ void setup() {
     g_bleReady = ble_nav::init(initialTel);
     if (!g_bleReady) {
         Serial.println("[BLE] ERROR: Failed to initialize BLE Navigation & Telemetry service!");
+        syncDisplay(true);
         return;
     }
+
+    std::snprintf(g_bleMacStr, sizeof(g_bleMacStr), "%s", NimBLEDevice::getAddress().toString().c_str());
 
     Serial.printf("[BLE] Service UUID : %s\n", ble_cfg::kClusterServiceUuid);
     Serial.printf("[BLE] Nav Frame    : %s (%u..%uB, R/W/WNR)\n",
@@ -388,11 +418,12 @@ void setup() {
                   ble_cfg::kBatteryLevelCharUuid16);
     Serial.printf("[BLE] Advertising started as '%s'\n", ble_cfg::kDeviceName);
     Serial.printf("[BLE] Address: %s | Preferred MTU: %u\n",
-                  NimBLEDevice::getAddress().toString().c_str(),
+                  g_bleMacStr,
                   ble_cfg::kPreferredMtu);
     logTelemetry("Initial", ble_nav::currentTelemetry());
     Serial.println("[CMD] Ready. Type 'help' for serial telemetry triggers (e.g. 'batt 45', 'fuel 12', 'preset low').");
 
+    syncDisplay(true);
     g_lastHeartbeatMs = millis();
 }
 
@@ -444,6 +475,8 @@ void loop() {
         g_lastHeartbeatMs = now;
         printStatusSnapshot();
     }
+
+    syncDisplay();
 
     delay(15);
 }

@@ -5,8 +5,9 @@ Bench development workspace for the BLE subsystem (`FR-3`, `FR-4`, and BLE/phone
 ## Folder Structure
 
 - `docs/` — Project requirements ([requirements.md](docs/requirements.md)), BLE research ([nav_ble_research.md](docs/nav_ble_research.md)), and engineering work log ([WORK_LOG.md](docs/WORK_LOG.md))
-- `include/` — BLE configuration and protocol headers
-- `src/` — Firmware source (`main.cpp`, `ble_nav_service.cpp`, `nav_protocol.cpp`, `telemetry_protocol.cpp`, `telemetry_scheduler.cpp`)
+- `include/` — BLE configuration, protocol headers, custom Waveshare panel config (`esp_panel_board_custom_conf.h`), and LCD display header (`cluster_display.h`)
+- `lib_target/` — Vendored Waveshare display libraries (`ESP32_Display_Panel`, `ESP32_IO_Expander`, `esp-lib-utils`) scoped to `target_esp32s3_lcd5`
+- `src/` — Firmware source (`main.cpp`, `ble_nav_service.cpp`, `nav_protocol.cpp`, `telemetry_protocol.cpp`, `telemetry_scheduler.cpp`, `cluster_display.cpp`)
 - `tests/` — Host C++ unit tests (`run_host_tests.sh`, `test_nav_protocol.cpp`, `test_telemetry_protocol.cpp`, `test_telemetry_scheduler.cpp`)
 - `android/` — Android BLE Companion App (Kotlin, `connectedDevice` foreground service, deterministic route simulator, OsmAnd V2 AIDL live navigation, live telemetry UI)
 - `platformio.ini` — PlatformIO environments (`bench_esp32s3` for testing, `target_esp32s3_lcd5` for target board)

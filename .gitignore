@@ -15,7 +15,7 @@ android/.cxx/
 # Collaboration bridge, local agent state, generated reports & credentials/secrets
 .bridge/
 .agents/
-docs/reports/*.html
+docs/reports/
 .env
 .env.*
 *.pem

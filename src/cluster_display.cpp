@@ -1,0 +1,547 @@
+#include "cluster_display.h"
+
+#if defined(CLUSTER_HAS_LCD) && CLUSTER_HAS_LCD
+
+#include <Arduino.h>
+#include <algorithm>
+#include <cstdio>
+#include <cstdlib>
+#include <cstring>
+#include <esp_display_panel.hpp>
+#include <esp_heap_caps.h>
+
+namespace cluster_display {
+namespace {
+
+constexpr int kWidth = 800;
+constexpr int kHeight = 480;
+constexpr size_t kCanvasBytes = static_cast<size_t>(kWidth) * static_cast<size_t>(kHeight) * sizeof(uint16_t);
+
+// Automotive dark RGB565 palette.
+constexpr uint16_t kBgColor = 0x0883;      // #0A1018
+constexpr uint16_t kHeaderColor = 0x10C5;  // #101828
+constexpr uint16_t kCardColor = 0x10E6;    // #121C30
+constexpr uint16_t kBorderColor = 0x298A;  // #2A3250
+constexpr uint16_t kTextPrimary = 0xFFFF;  // White
+constexpr uint16_t kTextMuted = 0x9CF3;    // Slate gray
+constexpr uint16_t kGreen = 0x2EEB;        // Emerald
+constexpr uint16_t kAmber = 0xFD20;        // Amber
+constexpr uint16_t kRed = 0xF9A6;          // Alert red
+constexpr uint16_t kCyan = 0x3E7F;         // Accent cyan
+constexpr uint16_t kBarTrack = 0x2127;     // Dark track
+
+// Standard 5x7 ASCII font (0x20..0x7E), column-major 5 bytes per glyph, LSB = top row.
+constexpr uint8_t kFont5x7[][5] = {
+    {0x00, 0x00, 0x00, 0x00, 0x00}, // ' '
+    {0x00, 0x00, 0x5F, 0x00, 0x00}, // '!'
+    {0x00, 0x07, 0x00, 0x07, 0x00}, // '"'
+    {0x14, 0x7F, 0x14, 0x7F, 0x14}, // '#'
+    {0x24, 0x2A, 0x7F, 0x2A, 0x12}, // '$'
+    {0x23, 0x13, 0x08, 0x64, 0x62}, // '%'
+    {0x36, 0x49, 0x55, 0x22, 0x50}, // '&'
+    {0x00, 0x05, 0x03, 0x00, 0x00}, // '''
+    {0x00, 0x1C, 0x22, 0x41, 0x00}, // '('
+    {0x00, 0x41, 0x22, 0x1C, 0x00}, // ')'
+    {0x08, 0x2A, 0x1C, 0x2A, 0x08}, // '*'
+    {0x08, 0x08, 0x3E, 0x08, 0x08}, // '+'
+    {0x00, 0x50, 0x30, 0x00, 0x00}, // ','
+    {0x08, 0x08, 0x08, 0x08, 0x08}, // '-'
+    {0x00, 0x60, 0x60, 0x00, 0x00}, // '.'
+    {0x20, 0x10, 0x08, 0x04, 0x02}, // '/'
+    {0x3E, 0x51, 0x49, 0x45, 0x3E}, // '0'
+    {0x00, 0x42, 0x7F, 0x40, 0x00}, // '1'
+    {0x42, 0x61, 0x51, 0x49, 0x46}, // '2'
+    {0x21, 0x41, 0x45, 0x4B, 0x31}, // '3'
+    {0x18, 0x14, 0x12, 0x7F, 0x10}, // '4'
+    {0x27, 0x45, 0x45, 0x45, 0x39}, // '5'
+    {0x3C, 0x4A, 0x49, 0x49, 0x30}, // '6'
+    {0x01, 0x71, 0x09, 0x05, 0x03}, // '7'
+    {0x36, 0x49, 0x49, 0x49, 0x36}, // '8'
+    {0x06, 0x49, 0x49, 0x29, 0x1E}, // '9'
+    {0x00, 0x36, 0x36, 0x00, 0x00}, // ':'
+    {0x00, 0x56, 0x36, 0x00, 0x00}, // ';'
+    {0x00, 0x08, 0x14, 0x22, 0x41}, // '<'
+    {0x14, 0x14, 0x14, 0x14, 0x14}, // '='
+    {0x41, 0x22, 0x14, 0x08, 0x00}, // '>'
+    {0x02, 0x01, 0x51, 0x09, 0x06}, // '?'
+    {0x32, 0x49, 0x79, 0x41, 0x3E}, // '@'
+    {0x7E, 0x11, 0x11, 0x11, 0x7E}, // 'A'
+    {0x7F, 0x49, 0x49, 0x49, 0x36}, // 'B'
+    {0x3E, 0x41, 0x41, 0x41, 0x22}, // 'C'
+    {0x7F, 0x41, 0x41, 0x22, 0x1C}, // 'D'
+    {0x7F, 0x49, 0x49, 0x49, 0x41}, // 'E'
+    {0x7F, 0x09, 0x09, 0x01, 0x01}, // 'F'
+    {0x3E, 0x41, 0x41, 0x51, 0x32}, // 'G'
+    {0x7F, 0x08, 0x08, 0x08, 0x7F}, // 'H'
+    {0x00, 0x41, 0x7F, 0x41, 0x00}, // 'I'
+    {0x20, 0x40, 0x41, 0x3F, 0x01}, // 'J'
+    {0x7F, 0x08, 0x14, 0x22, 0x41}, // 'K'
+    {0x7F, 0x40, 0x40, 0x40, 0x40}, // 'L'
+    {0x7F, 0x02, 0x04, 0x02, 0x7F}, // 'M'
+    {0x7F, 0x04, 0x08, 0x10, 0x7F}, // 'N'
+    {0x3E, 0x41, 0x41, 0x41, 0x3E}, // 'O'
+    {0x7F, 0x09, 0x09, 0x09, 0x06}, // 'P'
+    {0x3E, 0x41, 0x51, 0x21, 0x5E}, // 'Q'
+    {0x7F, 0x09, 0x19, 0x29, 0x46}, // 'R'
+    {0x46, 0x49, 0x49, 0x49, 0x31}, // 'S'
+    {0x01, 0x01, 0x7F, 0x01, 0x01}, // 'T'
+    {0x3F, 0x40, 0x40, 0x40, 0x3F}, // 'U'
+    {0x1F, 0x20, 0x40, 0x20, 0x1F}, // 'V'
+    {0x7F, 0x20, 0x18, 0x20, 0x7F}, // 'W'
+    {0x63, 0x14, 0x08, 0x14, 0x63}, // 'X'
+    {0x03, 0x04, 0x78, 0x04, 0x03}, // 'Y'
+    {0x61, 0x51, 0x49, 0x45, 0x43}, // 'Z'
+    {0x00, 0x00, 0x7F, 0x41, 0x41}, // '['
+    {0x02, 0x04, 0x08, 0x10, 0x20}, // '\'
+    {0x41, 0x41, 0x7F, 0x00, 0x00}, // ']'
+    {0x04, 0x02, 0x01, 0x02, 0x04}, // '^'
+    {0x40, 0x40, 0x40, 0x40, 0x40}, // '_'
+    {0x00, 0x01, 0x02, 0x04, 0x00}, // '`'
+    {0x20, 0x54, 0x54, 0x54, 0x78}, // 'a'
+    {0x7F, 0x48, 0x44, 0x44, 0x38}, // 'b'
+    {0x38, 0x44, 0x44, 0x44, 0x20}, // 'c'
+    {0x38, 0x44, 0x44, 0x48, 0x7F}, // 'd'
+    {0x38, 0x54, 0x54, 0x54, 0x18}, // 'e'
+    {0x08, 0x7E, 0x09, 0x01, 0x02}, // 'f'
+    {0x08, 0x14, 0x54, 0x54, 0x3C}, // 'g'
+    {0x7F, 0x08, 0x04, 0x04, 0x78}, // 'h'
+    {0x00, 0x44, 0x7D, 0x40, 0x00}, // 'i'
+    {0x20, 0x40, 0x44, 0x3D, 0x00}, // 'j'
+    {0x00, 0x7F, 0x10, 0x28, 0x44}, // 'k'
+    {0x00, 0x41, 0x7F, 0x40, 0x00}, // 'l'
+    {0x7C, 0x04, 0x18, 0x04, 0x78}, // 'm'
+    {0x7C, 0x08, 0x04, 0x04, 0x78}, // 'n'
+    {0x38, 0x44, 0x44, 0x44, 0x38}, // 'o'
+    {0x7C, 0x14, 0x14, 0x14, 0x08}, // 'p'
+    {0x08, 0x14, 0x14, 0x18, 0x7C}, // 'q'
+    {0x7C, 0x08, 0x04, 0x04, 0x08}, // 'r'
+    {0x48, 0x54, 0x54, 0x54, 0x20}, // 's'
+    {0x04, 0x3F, 0x44, 0x40, 0x20}, // 't'
+    {0x3C, 0x40, 0x40, 0x20, 0x7C}, // 'u'
+    {0x1C, 0x20, 0x40, 0x20, 0x1C}, // 'v'
+    {0x3C, 0x40, 0x30, 0x40, 0x3C}, // 'w'
+    {0x44, 0x28, 0x10, 0x28, 0x44}, // 'x'
+    {0x0C, 0x50, 0x50, 0x50, 0x3C}, // 'y'
+    {0x44, 0x64, 0x54, 0x4C, 0x44}, // 'z'
+    {0x00, 0x08, 0x36, 0x41, 0x00}, // '{'
+    {0x00, 0x00, 0x7F, 0x00, 0x00}, // '|'
+    {0x00, 0x41, 0x36, 0x08, 0x00}, // '}'
+    {0x08, 0x08, 0x2A, 0x1C, 0x08}, // '~'
+};
+
+esp_panel::board::Board* g_board = nullptr;
+esp_panel::drivers::LCD* g_lcd = nullptr;
+uint16_t* g_canvas = nullptr;
+bool g_ready = false;
+ViewState g_lastRendered{};
+bool g_hasRendered = false;
+
+void fillRect(int x, int y, int w, int h, uint16_t color) {
+    if (g_canvas == nullptr || w <= 0 || h <= 0) {
+        return;
+    }
+    const int x0 = std::max(0, x);
+    const int y0 = std::max(0, y);
+    const int x1 = std::min(kWidth, x + w);
+    const int y1 = std::min(kHeight, y + h);
+    for (int row = y0; row < y1; ++row) {
+        uint16_t* dst = g_canvas + row * kWidth + x0;
+        std::fill(dst, dst + (x1 - x0), color);
+    }
+}
+
+void drawRectBorder(int x, int y, int w, int h, int thickness, uint16_t color) {
+    fillRect(x, y, w, thickness, color);
+    fillRect(x, y + h - thickness, w, thickness, color);
+    fillRect(x, y, thickness, h, color);
+    fillRect(x + w - thickness, y, thickness, h, color);
+}
+
+void drawLineThick(int x0, int y0, int x1, int y1, int radius, uint16_t color) {
+    const int dx = std::abs(x1 - x0);
+    const int sx = (x0 < x1) ? 1 : -1;
+    const int dy = -std::abs(y1 - y0);
+    const int sy = (y0 < y1) ? 1 : -1;
+    int err = dx + dy;
+    int cx = x0;
+    int cy = y0;
+    for (;;) {
+        fillRect(cx - radius, cy - radius, radius * 2 + 1, radius * 2 + 1, color);
+        if (cx == x1 && cy == y1) {
+            break;
+        }
+        const int e2 = 2 * err;
+        if (e2 >= dy) {
+            err += dy;
+            cx += sx;
+        }
+        if (e2 <= dx) {
+            err += dx;
+            cy += sy;
+        }
+    }
+}
+
+void drawChar(int x, int y, char c, int scale, uint16_t color) {
+    const unsigned char uc = static_cast<unsigned char>(c);
+    const uint8_t idx = (uc >= 0x20U && uc <= 0x7EU) ? static_cast<uint8_t>(uc - 0x20U) : 0U;
+    const uint8_t* glyph = kFont5x7[idx];
+    for (int col = 0; col < 5; ++col) {
+        const uint8_t bits = glyph[col];
+        for (int row = 0; row < 7; ++row) {
+            if ((bits >> row) & 0x01U) {
+                fillRect(x + col * scale, y + row * scale, scale, scale, color);
+            }
+        }
+    }
+}
+
+void drawText(int x, int y, const char* text, int scale, uint16_t color, int maxWidthPx = kWidth) {
+    if (text == nullptr) {
+        return;
+    }
+    const int step = 6 * scale;
+    int cx = x;
+    for (const char* p = text; *p != '\0'; ++p) {
+        if ((cx + 5 * scale - x) > maxWidthPx) {
+            break;
+        }
+        drawChar(cx, y, *p, scale, color);
+        cx += step;
+    }
+}
+
+void drawBadge(int x, int y, const char* label, uint16_t bgColor, uint16_t fgColor) {
+    const int len = static_cast<int>(std::strlen(label));
+    const int w = len * 12 + 24;
+    const int h = 30;
+    fillRect(x, y, w, h, bgColor);
+    drawText(x + 12, y + 8, label, 2, fgColor, w - 16);
+}
+
+void drawManeuverIcon(int boxX, int boxY, int boxSize, nav_proto::NavManeuver maneuver, nav_proto::NavStatus status) {
+    fillRect(boxX, boxY, boxSize, boxSize, kHeaderColor);
+    drawRectBorder(boxX, boxY, boxSize, boxSize, 2, kBorderColor);
+
+    const int cx = boxX + boxSize / 2;
+    const int cy = boxY + boxSize / 2;
+    const uint16_t accent = (status == nav_proto::NavStatus::REROUTING)
+                                ? kAmber
+                                : ((status == nav_proto::NavStatus::ARRIVED) ? kGreen : kCyan);
+
+    if (status == nav_proto::NavStatus::IDLE || maneuver == nav_proto::NavManeuver::NONE) {
+        drawRectBorder(cx - 26, cy - 26, 52, 52, 4, kTextMuted);
+        fillRect(cx - 6, cy - 6, 12, 12, kTextMuted);
+        return;
+    }
+
+    switch (maneuver) {
+        case nav_proto::NavManeuver::ARRIVE:
+            fillRect(cx - 24, cy - 24, 48, 48, accent);
+            fillRect(cx - 12, cy - 12, 24, 24, kHeaderColor);
+            break;
+        case nav_proto::NavManeuver::LEFT:
+        case nav_proto::NavManeuver::SHARP_LEFT:
+        case nav_proto::NavManeuver::SLIGHT_LEFT:
+        case nav_proto::NavManeuver::KEEP_LEFT:
+        case nav_proto::NavManeuver::EXIT_LEFT:
+            drawLineThick(cx + 22, cy + 36, cx + 22, cy, 4, accent);
+            drawLineThick(cx + 22, cy, cx - 28, cy, 4, accent);
+            drawLineThick(cx - 28, cy, cx - 10, cy - 16, 4, accent);
+            drawLineThick(cx - 28, cy, cx - 10, cy + 16, 4, accent);
+            break;
+        case nav_proto::NavManeuver::RIGHT:
+        case nav_proto::NavManeuver::SHARP_RIGHT:
+        case nav_proto::NavManeuver::SLIGHT_RIGHT:
+        case nav_proto::NavManeuver::KEEP_RIGHT:
+        case nav_proto::NavManeuver::EXIT_RIGHT:
+            drawLineThick(cx - 22, cy + 36, cx - 22, cy, 4, accent);
+            drawLineThick(cx - 22, cy, cx + 28, cy, 4, accent);
+            drawLineThick(cx + 28, cy, cx + 10, cy - 16, 4, accent);
+            drawLineThick(cx + 28, cy, cx + 10, cy + 16, 4, accent);
+            break;
+        case nav_proto::NavManeuver::UTURN_LEFT:
+        case nav_proto::NavManeuver::UTURN_RIGHT:
+            drawLineThick(cx + 18, cy + 34, cx + 18, cy - 18, 4, accent);
+            drawLineThick(cx + 18, cy - 18, cx - 18, cy - 18, 4, accent);
+            drawLineThick(cx - 18, cy - 18, cx - 18, cy + 22, 4, accent);
+            drawLineThick(cx - 18, cy + 22, cx - 32, cy + 6, 4, accent);
+            drawLineThick(cx - 18, cy + 22, cx - 4, cy + 6, 4, accent);
+            break;
+        case nav_proto::NavManeuver::ROUNDABOUT:
+            drawRectBorder(cx - 24, cy - 24, 48, 48, 6, accent);
+            drawLineThick(cx, cy - 24, cx, cy - 44, 4, accent);
+            drawLineThick(cx, cy - 44, cx - 12, cy - 30, 4, accent);
+            drawLineThick(cx, cy - 44, cx + 12, cy - 30, 4, accent);
+            break;
+        default:
+            drawLineThick(cx, cy + 36, cx, cy - 34, 4, accent);
+            drawLineThick(cx, cy - 34, cx - 18, cy - 14, 4, accent);
+            drawLineThick(cx, cy - 34, cx + 18, cy - 14, 4, accent);
+            break;
+    }
+}
+
+void drawProgressBar(int x, int y, int w, int h, uint8_t pct, uint16_t fillColor) {
+    fillRect(x, y, w, h, kBarTrack);
+    drawRectBorder(x, y, w, h, 2, kBorderColor);
+    const uint8_t clamped = std::min<uint8_t>(pct, 100U);
+    const int innerW = ((w - 8) * clamped) / 100;
+    if (innerW > 0) {
+        fillRect(x + 4, y + 4, innerW, h - 8, fillColor);
+    }
+}
+
+bool viewEquals(const ViewState& a, const ViewState& b) {
+    return a.ble_ready == b.ble_ready &&
+           a.ble_connected == b.ble_connected &&
+           a.advertising == b.advertising &&
+           a.rx_ok == b.rx_ok &&
+           a.tx_ntf == b.tx_ntf &&
+           std::strcmp(a.device_name, b.device_name) == 0 &&
+           std::strcmp(a.mac_addr, b.mac_addr) == 0 &&
+           a.nav.seq == b.nav.seq &&
+           a.nav.status == b.nav.status &&
+           a.nav.maneuver == b.nav.maneuver &&
+           a.nav.roundabout_exit == b.nav.roundabout_exit &&
+           a.nav.dist_to_turn_m == b.nav.dist_to_turn_m &&
+           a.nav.eta_min == b.nav.eta_min &&
+           a.nav.rem_dist_100m == b.nav.rem_dist_100m &&
+           std::strcmp(a.nav.street, b.nav.street) == 0 &&
+           a.tel.batt_mv == b.tel.batt_mv &&
+           a.tel.batt_pct == b.tel.batt_pct &&
+           a.tel.fuel_mv == b.tel.fuel_mv &&
+           a.tel.fuel_pct == b.tel.fuel_pct &&
+           a.tel.flags == b.tel.flags;
+}
+
+void formatDistance(uint32_t meters, char* out, size_t outLen) {
+    if (meters >= 1000U) {
+        const unsigned whole = meters / 1000U;
+        const unsigned tenth = (meters % 1000U) / 100U;
+        std::snprintf(out, outLen, "%u.%u km", whole, tenth);
+    } else {
+        std::snprintf(out, outLen, "%lu m", static_cast<unsigned long>(meters));
+    }
+}
+
+} // namespace
+
+bool init() {
+    if (g_ready) {
+        return true;
+    }
+
+    g_canvas = static_cast<uint16_t*>(heap_caps_malloc(kCanvasBytes, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT));
+    if (g_canvas == nullptr) {
+        Serial.println("[LCD] ERROR: Failed to allocate 768 KB RGB565 PSRAM canvas");
+        return false;
+    }
+
+    g_board = new esp_panel::board::Board();
+    if (g_board == nullptr || !g_board->init()) {
+        Serial.println("[LCD] ERROR: Waveshare Board init() failed");
+        return false;
+    }
+
+    g_lcd = g_board->getLCD();
+    if (g_lcd == nullptr) {
+        Serial.println("[LCD] ERROR: Board LCD handle is null");
+        return false;
+    }
+
+    auto* lcdBus = g_lcd->getBus();
+    if (lcdBus != nullptr && lcdBus->getBasicAttributes().type == ESP_PANEL_BUS_TYPE_RGB) {
+        static_cast<esp_panel::drivers::BusRGB*>(lcdBus)->configRGB_BounceBufferSize(g_lcd->getFrameWidth() * 10);
+    }
+
+    if (!g_board->begin()) {
+        Serial.println("[LCD] ERROR: Waveshare Board begin() failed");
+        return false;
+    }
+
+    g_ready = true;
+    g_hasRendered = false;
+    Serial.printf("[LCD] Ready: %dx%d RGB565 (PSRAM total=%u B, free=%u B)\n",
+                  g_lcd->getFrameWidth(),
+                  g_lcd->getFrameHeight(),
+                  static_cast<unsigned>(ESP.getPsramSize()),
+                  static_cast<unsigned>(ESP.getFreePsram()));
+    return true;
+}
+
+bool isReady() {
+    return g_ready;
+}
+
+void render(const ViewState& state, bool force) {
+    if (!g_ready || g_lcd == nullptr || g_canvas == nullptr) {
+        return;
+    }
+    if (!force && g_hasRendered && viewEquals(state, g_lastRendered)) {
+        return;
+    }
+    g_lastRendered = state;
+    g_hasRendered = true;
+
+    fillRect(0, 0, kWidth, kHeight, kBgColor);
+
+    // Header bar.
+    fillRect(0, 0, kWidth, 66, kHeaderColor);
+    fillRect(0, 64, kWidth, 2, kBorderColor);
+    drawText(20, 20, "DIGITAL CLUSTER", 3, kTextPrimary);
+
+    const char* bleLabel = "BLE ERROR";
+    uint16_t bleBg = kRed;
+    uint16_t bleFg = kTextPrimary;
+    if (state.ble_ready) {
+        if (state.ble_connected) {
+            bleLabel = "CONNECTED";
+            bleBg = kGreen;
+            bleFg = 0x0000;
+        } else if (state.advertising) {
+            bleLabel = "ADVERTISING";
+            bleBg = kAmber;
+            bleFg = 0x0000;
+        } else {
+            bleLabel = "BLE IDLE";
+            bleBg = kBorderColor;
+        }
+    }
+    drawBadge(360, 18, bleLabel, bleBg, bleFg);
+
+    char idLine[48]{};
+    std::snprintf(idLine, sizeof(idLine), "%s", state.device_name[0] ? state.device_name : "Cluster-BLE");
+    drawText(545, 14, idLine, 2, kTextPrimary, 240);
+    drawText(545, 38, state.mac_addr[0] ? state.mac_addr : "--:--:--:--:--:--", 2, kTextMuted, 240);
+
+    // Left panel: Navigation.
+    fillRect(20, 82, 452, 348, kCardColor);
+    drawRectBorder(20, 82, 452, 348, 2, kBorderColor);
+    drawText(38, 98, "NAVIGATION", 2, kTextMuted);
+
+    const uint16_t navPillBg = (state.nav.status == nav_proto::NavStatus::NAVIGATING)
+                                   ? kCyan
+                                   : ((state.nav.status == nav_proto::NavStatus::ARRIVED)
+                                          ? kGreen
+                                          : ((state.nav.status == nav_proto::NavStatus::REROUTING) ? kAmber : kBorderColor));
+    const uint16_t navPillFg = (state.nav.status == nav_proto::NavStatus::IDLE) ? kTextPrimary : 0x0000;
+    drawBadge(314, 92, nav_proto::statusName(state.nav.status), navPillBg, navPillFg);
+
+    drawManeuverIcon(38, 136, 128, state.nav.maneuver, state.nav.status);
+
+    char distBuf[24]{};
+    if (state.nav.status == nav_proto::NavStatus::IDLE) {
+        std::snprintf(distBuf, sizeof(distBuf), "---");
+    } else {
+        formatDistance(state.nav.dist_to_turn_m, distBuf, sizeof(distBuf));
+    }
+    drawText(184, 144, distBuf, 4, kTextPrimary, 272);
+
+    char manBuf[40]{};
+    if (state.nav.roundabout_exit > 0) {
+        std::snprintf(manBuf, sizeof(manBuf), "%s EX %u",
+                      nav_proto::maneuverName(state.nav.maneuver),
+                      state.nav.roundabout_exit);
+    } else {
+        std::snprintf(manBuf, sizeof(manBuf), "%s", nav_proto::maneuverName(state.nav.maneuver));
+    }
+    drawText(184, 196, manBuf, 2, kCyan, 272);
+
+    const char* streetText = state.nav.street;
+    if (streetText[0] == '\0') {
+        switch (state.nav.status) {
+            case nav_proto::NavStatus::NAVIGATING:
+                streetText = "Unnamed road";
+                break;
+            case nav_proto::NavStatus::REROUTING:
+                streetText = "Recalculating...";
+                break;
+            case nav_proto::NavStatus::ARRIVED:
+                streetText = "Destination reached";
+                break;
+            case nav_proto::NavStatus::IDLE:
+            default:
+                streetText = state.ble_connected ? "Waiting for route..." : "Connect Android Companion";
+                break;
+        }
+    }
+    drawText(38, 286, streetText, 2, kTextPrimary, 416);
+
+    char navStats[64]{};
+    std::snprintf(navStats, sizeof(navStats), "ETA %u min   REM %u.%u km   RX %lu",
+                  state.nav.eta_min,
+                  static_cast<unsigned>(state.nav.rem_dist_100m / 10U),
+                  static_cast<unsigned>(state.nav.rem_dist_100m % 10U),
+                  static_cast<unsigned long>(state.rx_ok));
+    drawText(38, 392, navStats, 2, kTextMuted, 416);
+
+    // Right panel: Vehicle Telemetry.
+    fillRect(488, 82, 292, 348, kCardColor);
+    drawRectBorder(488, 82, 292, 348, 2, kBorderColor);
+    drawText(506, 98, "TELEMETRY", 2, kTextMuted);
+
+    const bool isSim = (state.tel.flags & telemetry_proto::kFlagSimulated) != 0U;
+    drawBadge(692, 92, isSim ? "SIM" : "ADC", isSim ? kAmber : kCyan, 0x0000);
+
+    // Battery block.
+    char pctBuf[16]{};
+    char mvBuf[24]{};
+    const bool lowBatt = (state.tel.flags & telemetry_proto::kFlagLowBattery) != 0U;
+    const uint16_t battColor = lowBatt ? kRed : ((state.tel.batt_pct <= 35U) ? kAmber : kGreen);
+    drawText(506, 144, "BATTERY", 2, kTextMuted);
+    std::snprintf(pctBuf, sizeof(pctBuf), "%u%%", state.tel.batt_pct);
+    drawText(506, 170, pctBuf, 4, battColor, 130);
+    std::snprintf(mvBuf, sizeof(mvBuf), "%u mV", state.tel.batt_mv);
+    drawText(642, 182, mvBuf, 2, kTextPrimary, 128);
+    drawProgressBar(506, 214, 256, 24, state.tel.batt_pct, battColor);
+    if (lowBatt) {
+        drawText(506, 244, "! LOW BATTERY", 2, kRed, 256);
+    }
+
+    // Fuel block.
+    const bool lowFuel = (state.tel.flags & telemetry_proto::kFlagLowFuel) != 0U;
+    const uint16_t fuelColor = lowFuel ? kRed : ((state.tel.fuel_pct <= 30U) ? kAmber : kCyan);
+    drawText(506, 274, "FUEL", 2, kTextMuted);
+    std::snprintf(pctBuf, sizeof(pctBuf), "%u%%", state.tel.fuel_pct);
+    drawText(506, 300, pctBuf, 4, fuelColor, 130);
+    std::snprintf(mvBuf, sizeof(mvBuf), "%u mV", state.tel.fuel_mv);
+    drawText(642, 312, mvBuf, 2, kTextPrimary, 128);
+    drawProgressBar(506, 344, 256, 24, state.tel.fuel_pct, fuelColor);
+    if (lowFuel) {
+        drawText(506, 374, "! LOW FUEL", 2, kRed, 256);
+    }
+
+    char telStats[32]{};
+    std::snprintf(telStats, sizeof(telStats), "TX NTF %lu", static_cast<unsigned long>(state.tx_ntf));
+    drawText(506, 400, telStats, 2, kTextMuted, 256);
+
+    // Footer + compact RGB color check strip.
+    drawText(20, 448, "Waveshare 5\" 800x480 ST7262 + NimBLE", 2, kTextMuted, 540);
+    fillRect(580, 444, 44, 22, 0xF800); // Red
+    fillRect(630, 444, 44, 22, 0x07E0); // Green
+    fillRect(680, 444, 44, 22, 0x001F); // Blue
+    fillRect(730, 444, 44, 22, 0xFFFF); // White
+
+    g_lcd->drawBitmap(0, 0, kWidth, kHeight, reinterpret_cast<const uint8_t*>(g_canvas));
+}
+
+} // namespace cluster_display
+
+#else
+
+namespace cluster_display {
+
+bool init() {
+    return true;
+}
+
+bool isReady() {
+    return false;
+}
+
+void render(const ViewState&, bool) {}
+
+} // namespace cluster_display
+
+#endif
