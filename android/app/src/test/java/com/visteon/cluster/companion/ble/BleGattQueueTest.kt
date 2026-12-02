@@ -82,16 +82,14 @@ class BleGattQueueTest {
         assertTrue(queue.enqueue(opA))
         assertTrue(queue.enqueue(opB))
         assertEquals(listOf(opA), session1.dispatched)
-        assertTrue(queue.hasInFlight())
-        assertEquals(1, queue.pendingCount())
+        // One operation in flight, so exactly one timeout is armed.
         assertEquals(1, scheduler.scheduled.size)
 
         // Frame A times out at 4000 ms while Frame B is pending.
         assertTrue(scheduler.firePendingTimeout())
 
         assertTrue(queue.isSessionWedged())
-        assertFalse(queue.hasInFlight())
-        assertEquals(0, queue.pendingCount())
+        assertTrue(scheduler.scheduled.isEmpty())
         assertEquals(listOf(opA to session1Id), recoveries)
         // Frame B must NEVER be dispatched on the wedged session.
         assertEquals(listOf(opA), session1.dispatched)
@@ -136,6 +134,8 @@ class BleGattQueueTest {
         assertEquals(listOf(opB), session2.dispatched)
 
         // Late callback tagged with session1Id arrives while Frame B is in flight on session 2.
+        val opC = navWriteOp(seq = 12)
+        assertTrue(queue.enqueue(opC))
         assertNull(
             queue.onCharacteristicWrite(
                 sessionId = session1Id,
@@ -143,10 +143,11 @@ class BleGattQueueTest {
                 status = BleGattQueue.STATUS_SUCCESS
             )
         )
+        // Frame B is still in flight: no outcome, and Frame C has not been dispatched.
         assertTrue(outcomes.isEmpty())
-        assertTrue(queue.hasInFlight())
+        assertEquals(listOf(opB), session2.dispatched)
 
-        // Genuine callback on session 2 acknowledges Frame B.
+        // Genuine callback on session 2 acknowledges Frame B, which lets Frame C start.
         val confirmed = queue.onCharacteristicWrite(
             sessionId = session2Id,
             uuid = BleConstants.NAV_FRAME_CHAR_UUID,
@@ -154,7 +155,7 @@ class BleGattQueueTest {
         )
         assertEquals(BleGattQueue.WriteOutcome.Acknowledged(opB, session2Id), confirmed)
         assertEquals(listOf(confirmed), outcomes)
-        assertFalse(queue.hasInFlight())
+        assertEquals(listOf(opB, opC), session2.dispatched)
     }
 
     @Test
@@ -182,6 +183,9 @@ class BleGattQueueTest {
         // Unmatched write callback while a ReadCharacteristic is in flight.
         val readOp = BleGattQueue.Operation.ReadCharacteristic(BleConstants.TELEMETRY_CHAR_UUID)
         assertTrue(queue.enqueue(readOp))
+        // A write queued behind the read must wait for it.
+        val opFailed = navWriteOp(seq = 21)
+        assertTrue(queue.enqueue(opFailed))
         assertNull(
             queue.onCharacteristicWrite(
                 sessionId = sessionId,
@@ -190,13 +194,16 @@ class BleGattQueueTest {
             )
         )
         assertTrue(outcomes.isEmpty())
-        assertTrue(queue.hasInFlight())
+        assertEquals(listOf(readOp), session.dispatched)
 
-        // Complete the read, then test a failed write (status=133).
-        assertEquals(readOp, queue.onCharacteristicRead(sessionId, BleConstants.TELEMETRY_CHAR_UUID))
-        val opFailed = navWriteOp(seq = 21)
+        // Complete the read; the queued write starts.
+        assertEquals(
+            readOp,
+            queue.onOperationCompleted(sessionId, BleGattQueue.OpKind.READ_CHAR, BleConstants.TELEMETRY_CHAR_UUID)
+        )
+        assertEquals(listOf(readOp, opFailed), session.dispatched)
+        // then test a failed write (status=133).
         val opSuccess = navWriteOp(seq = 22)
-        assertTrue(queue.enqueue(opFailed))
         assertTrue(queue.enqueue(opSuccess))
 
         val failedOutcome = queue.onCharacteristicWrite(
@@ -251,7 +258,7 @@ class BleGattQueueTest {
         )
         assertEquals(listOf(op1, op2), session.dispatched)
         assertEquals(1, scheduler.scheduled.size)
-        assertEquals(op2, queue.onCharacteristicRead(sessionId, BleConstants.BATTERY_LEVEL_CHAR_UUID))
+        assertEquals(op2, queue.onOperationCompleted(sessionId, BleGattQueue.OpKind.READ_CHAR, BleConstants.BATTERY_LEVEL_CHAR_UUID))
         assertTrue(scheduler.scheduled.isEmpty())
     }
 
@@ -278,7 +285,6 @@ class BleGattQueueTest {
             listOf(BleGattQueue.DescriptorWriteOutcome.Failed(op, sessionId, status = 201, reason = "status=201")),
             descOutcomes
         )
-        assertFalse(queue.hasInFlight())
         assertTrue(scheduler.scheduled.isEmpty())
     }
 }

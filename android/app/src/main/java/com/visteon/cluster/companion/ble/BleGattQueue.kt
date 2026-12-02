@@ -27,18 +27,6 @@ class BleGattQueue internal constructor(
     private val onTimeoutRecovery: (Operation, Long) -> Unit = { _, _ -> },
     private val onLog: (String) -> Unit = {}
 ) {
-    constructor(
-        handler: Handler,
-        onLog: (String) -> Unit
-    ) : this(
-        scheduler = HandlerTimeoutScheduler(handler),
-        timeoutMs = BleConstants.GATT_OP_TIMEOUT_MS,
-        onWriteOutcome = {},
-        onDescriptorOutcome = {},
-        onTimeoutRecovery = { _, _ -> },
-        onLog = onLog
-    )
-
     internal interface TimeoutScheduler {
         fun schedule(delayMs: Long, task: Runnable)
         fun cancel(task: Runnable)
@@ -210,9 +198,6 @@ class BleGattQueue internal constructor(
         onTimeoutRecovery(timedOut.operation, timedOut.sessionId)
     }
 
-    fun attachGatt(gatt: BluetoothGatt?): Long =
-        attachSession(gatt?.let { AndroidGattSession(it) })
-
     internal fun attachSession(session: GattSession?): Long {
         clear()
         activeSession = session
@@ -221,13 +206,7 @@ class BleGattQueue internal constructor(
         return activeSessionId
     }
 
-    fun currentSessionId(): Long = activeSessionId
-
     fun isSessionWedged(): Boolean = sessionWedged
-
-    fun hasInFlight(): Boolean = inFlight != null
-
-    fun pendingCount(): Int = pending.size
 
     fun enqueue(op: Operation): Boolean {
         if (activeSession == null || sessionWedged) {
@@ -246,10 +225,6 @@ class BleGattQueue internal constructor(
         return true
     }
 
-    fun onCharacteristicRead(sessionId: Long, uuid: UUID): Operation.ReadCharacteristic? =
-        onOperationCompleted(sessionId, OpKind.READ_CHAR, uuid, STATUS_SUCCESS)
-            as? Operation.ReadCharacteristic
-
     fun onCharacteristicWrite(sessionId: Long, uuid: UUID, status: Int): WriteOutcome? {
         val current = matchAndComplete(sessionId, OpKind.WRITE_CHAR, uuid) ?: return null
         val writeOp = current.operation as Operation.WriteCharacteristic
@@ -267,10 +242,6 @@ class BleGattQueue internal constructor(
         drainNext()
         return outcome
     }
-
-    fun onDescriptorWrite(sessionId: Long, uuid: UUID): Operation.WriteDescriptor? =
-        onOperationCompleted(sessionId, OpKind.WRITE_DESC, uuid, STATUS_SUCCESS)
-            as? Operation.WriteDescriptor
 
     fun onOperationCompleted(
         sessionId: Long,
@@ -300,7 +271,7 @@ class BleGattQueue internal constructor(
         return current.operation
     }
 
-    fun clear() {
+    private fun clear() {
         scheduler.cancel(timeoutRunnable)
         pending.clear()
         inFlight = null
