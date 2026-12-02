@@ -1,5 +1,7 @@
 # Handoff: Android app architecture work
 
+> **Status: COMPLETED** in commits `4f0eea1`, `b3692e6`, `9342038`, `7bf3dfd`, `d7709fc` (Improvement 1 finished). Remaining Android improvements (2–5) and `POLISH-02` are tracked in [BACKLOG.md](../BACKLOG.md).
+
 **Written:** 2026-12-02, at commit `9c0db0f` on `main`.
 **For:** a new chat opened in `/home/pratham/Documents/VISTEON_PRoject`.
 **Written by:** the previous chat, which did a read-only architecture review of the Android app. No app code was changed in that chat.

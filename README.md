@@ -1,10 +1,10 @@
 # Instrument Cluster — BLE Firmware Workspace
 
-Bench development workspace for the BLE subsystem (`FR-3`, `FR-4`, and BLE/phone side of `FR-5`/`FR-6`) of the digital instrument cluster (target: Waveshare `ESP32-S3-Touch-LCD-5` + `7Semi ADS1115`). Target 5-inch RGB display rendering (`FR-1`), real `ADS1115` I2C telemetry (`FR-2`), and final §5 project report deliverables are pending full target-board integration.
+Development workspace for the BLE (`FR-3`, `FR-4`), Android navigation/telemetry (`FR-5`, `FR-6`), and Waveshare `ESP32-S3-Touch-LCD-5` `800×480` RGB dashboard (`FR-1`) subsystems of the digital instrument cluster. Real `7Semi ADS1115` I2C ADC telemetry (`FR-2`), creative extras (`§4`), and final `§5` project report deliverables are tracked in [docs/BACKLOG.md](docs/BACKLOG.md).
 
 ## Folder Structure
 
-- `docs/` — Project requirements ([requirements.md](docs/requirements.md)), BLE research ([nav_ble_research.md](docs/nav_ble_research.md)), and engineering work log ([WORK_LOG.md](docs/WORK_LOG.md))
+- `docs/` — Project requirements ([requirements.md](docs/requirements.md)), BLE research ([nav_ble_research.md](docs/nav_ble_research.md)), active backlog ([BACKLOG.md](docs/BACKLOG.md)), work log ([WORK_LOG.md](docs/WORK_LOG.md)), and archived step logs (`docs/archive/`)
 - `include/` — BLE configuration, protocol headers, custom Waveshare panel config (`esp_panel_board_custom_conf.h`), and LCD display header (`cluster_display.h`)
 - `lib_target/` — Vendored Waveshare display libraries (`ESP32_Display_Panel`, `ESP32_IO_Expander`, `esp-lib-utils`) scoped to `target_esp32s3_lcd5`
 - `src/` — Firmware source (`main.cpp`, `ble_nav_service.cpp`, `nav_protocol.cpp`, `telemetry_protocol.cpp`, `telemetry_scheduler.cpp`, `cluster_display.cpp`)

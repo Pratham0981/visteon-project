@@ -27,7 +27,9 @@
 - **Security rule:** Never write secrets, tokens, API keys, or `.env` contents into `.bridge/in/`.
 
 ## Context Pointers
-- **`docs/WORK_LOG.md`** — Read at session start or before planning the next step for completed milestones, build metrics, and test outcomes (**Step 1 complete** `addab69`; **Step 2 complete & OTA verified** `7be6e85`; **Step 3 complete & OTA verified** `2c92c4a`/`ddfd769`; **Step 4A complete & OTA verified** `e214f8d` + **Step 4A Hardening** `28e8528`; **Step 4B complete & OTA verified** `19a489e`; **Step 4C complete & OTA verified** `e59095f`, `b933ed5`, `472640d`, `ee849f3`; **Step 4D Hardening** `c4875ac`; **Step 5A complete & OTA verified** Waveshare `800×480` RGB LCD + BLE + Android update + live OsmAnd~ streaming; **Android BLE link behind one seam (`BleLink.kt`) complete & review-fixed** `4f0eea1`, `b3692e6`, `9342038`, `7bf3dfd` (`71/71` unit tests, `lintDebug` `0` errors); **Next:** `target_esp32s3_lcd5` `7Semi ADS1115` I2C ADC integration on shared `SDA=8`/`SCL=9`). Run `./tests/run_host_tests.sh` for host C++ checks.
-- **`docs/nav_ble_research.md`** — Read before Step 3 / Step 4 for Android BLE rules, planned `Cluster Telemetry` schema, OsmAnd AIDL + demo simulator strategy, and NimBLE `v2.5.2` constraints.
-- **`docs/requirements.md`** — Read when scoping GATT characteristics, FR-1..FR-6, or target hardware constraints (`Android only` locked).
+- **Current baseline:** Step 5A (`800×480` Waveshare RGB LCD, `9c0db0f`) + Android `BleLink` refactor (`d7709fc`: `71/71` unit tests, `lintDebug` `0` errors).
+- **`docs/WORK_LOG.md`** — Milestone index + recent verification logs (`Step 5A`, `BleLink` refactor); older detailed logs (Steps 0–4D) are archived in `docs/archive/WORK_LOG_STEPS_0_TO_4.md`. Run `./tests/run_host_tests.sh` for host C++ checks.
+- **`docs/BACKLOG.md`** — Active next steps (`7Semi ADS1115` I2C ADC on `SDA=8`/`SCL=9`, open firmware audit findings, Android Improvements 2–5, `POLISH-01`/`02`, and phone smoke-check list).
+- **`docs/nav_ble_research.md`** — Android BLE rules, `Cluster Telemetry` schema, OsmAnd AIDL + demo simulator strategy, and NimBLE `v2.5.2` constraints.
+- **`docs/requirements.md`** — Hardware specs, FR-1..FR-6, §4/§5 deliverables, and locked decisions (`Android only`).
 - **`codebase-memory-mcp` (`home-pratham-Documents-VISTEON_PRoject`)** — Run `manage_adr(mode="get")` and `index_status` for the persisted ADR and code graph.

@@ -45,7 +45,8 @@ The brief asks the team to add features beyond the minimum, using their own crea
 **Status:** Partially defined and implemented (BLE/phone scope):
 - **Bidirectional Cluster Telemetry (`0x180F`/`0x2A19` + `Cluster Telemetry`):** Streams live battery (`mV`, `%`), fuel (`mV`, `%`), and threshold/source flags (`LOW_BATT <= 20%`, `LOW_FUEL <= 15%`, `SIM`) back to the Android companion app with `<= 1 Hz` rate-limited notifications.
 - **Android Companion Dashboard & Route Sources:** Provides a `connectedDevice` foreground BLE link, live battery/fuel gauges with warning badges, 17-maneuver icon canvas, deterministic 6-leg route simulator, and OsmAnd V2 AIDL live navigation streaming (`Demo | OsmAnd` toggle).
-- **Remaining:** Target-display (`FR-1`, `FR-2`, `FR-5`, `FR-6`) and creative extras to be finalized with the team during full cluster integration.
+- **Target RGB Dashboard (`FR-1`, `FR-5`, `FR-6`):** `800×480` PSRAM RGB565 cluster UI on Waveshare `ESP32-S3-Touch-LCD-5` (`target_esp32s3_lcd5`, Step 5A) displaying live BLE status, navigation maneuver/distance/street/ETA, and battery/fuel telemetry.
+- **Remaining:** Real `7Semi ADS1115` ADC integration (`FR-2`) and team creative extras to be finalized during full cluster integration.
 
 ## 5. Required Project Documentation
 
@@ -64,7 +65,7 @@ The brief asks the team to add features beyond the minimum, using their own crea
 
 | # | Item | Status |
 |---|------|--------|
-| 1 | Hardware platform | Decided: Waveshare `ESP32-S3-Touch-LCD-5` `Rev 1.1` (`800×480`, `ESP32-S3-WROOM-1` `MCN16R8`: 16MB Flash, 8MB PSRAM; touch unused). Bench BLE verified on `ESP32-S3` N8R8; target LCD integration pending. |
+| 1 | Hardware platform | Decided: Waveshare `ESP32-S3-Touch-LCD-5` `Rev 1.1` (`800×480`, `ESP32-S3-WROOM-1` `MCN16R8`: 16MB Flash, 8MB PSRAM; touch unused). Bench BLE (`ESP32-S3` N8R8) and target `800×480` RGB LCD dashboard (`target_esp32s3_lcd5`, Step 5A) verified OTA. |
 | 1a | 2 analog inputs for battery and fuel monitoring (FR-2) | Decided: External `7Semi ADS1115` 16-bit 4-Channel I2C ADC connected to onboard `SDA`/`SCL`. Bench-simulated over serial CLI; ADS1115 I2C driver & divider wiring pending. |
 | 2 | Phone app OS (Android, iOS or both) | Decided: Android only (Kotlin companion verified on Android 16 / API 36). |
 | 3 | How the phone app gets turn-by-turn data (own navigation logic or a third-party maps source) | Decided: Deterministic Built-in 6-Leg Route Simulator (Step 4A) + OsmAnd V2 AIDL live navigation provider (implemented & OTA-verified in Step 4B on `OsmAnd~ 5.4.10`; optional Google Maps `NotificationListenerService` fallback documented in [nav_ble_research.md](nav_ble_research.md) but not enabled). |
