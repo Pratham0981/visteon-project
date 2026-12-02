@@ -22,18 +22,31 @@ import android.os.Looper
 import android.os.ParcelUuid
 import java.util.UUID
 
-// Android adapter for the Bluetooth seam. This is the only file that touches
-// Android Bluetooth classes and the main-thread Handler.
+// Android adapter for the link module. This is the only file that touches
+// Android Bluetooth classes and the main-thread Handler: [AndroidMainClock] is
+// the clock and [AndroidBleTransport] the Bluetooth transport.
 
-internal class HandlerTimeoutScheduler(
-    private val handler: Handler
-) : BleGattQueue.TimeoutScheduler {
-    override fun schedule(delayMs: Long, task: Runnable) {
-        handler.postDelayed(task, delayMs)
+internal class AndroidMainClock : BleClock {
+    private val mainHandler = Handler(Looper.getMainLooper())
+
+    override fun nowMs(): Long = System.currentTimeMillis()
+
+    override fun isOnMain(): Boolean = Looper.myLooper() == Looper.getMainLooper()
+
+    override fun runOnMain(block: () -> Unit) {
+        if (isOnMain()) {
+            block()
+        } else {
+            mainHandler.post(block)
+        }
     }
 
-    override fun cancel(task: Runnable) {
-        handler.removeCallbacks(task)
+    override fun postDelayed(delayMs: Long, task: Runnable) {
+        mainHandler.postDelayed(task, delayMs)
+    }
+
+    override fun removeCallbacks(task: Runnable) {
+        mainHandler.removeCallbacks(task)
     }
 }
 
@@ -46,9 +59,9 @@ internal class AndroidGattSession(
     override fun dispatch(op: BleGattQueue.Operation): BleGattQueue.DispatchOutcome {
         return when (op) {
             is BleGattQueue.Operation.ReadCharacteristic -> {
-                val ch = op.characteristic ?: resolveCharacteristic(op.targetUuid)
-                    ?: return BleGattQueue.DispatchOutcome.Failed(reason = "missing characteristic")
-                if (gatt.readCharacteristic(ch)) {
+                    val ch = resolveCharacteristic(op.targetUuid)
+                        ?: return BleGattQueue.DispatchOutcome.Failed(reason = "missing characteristic")
+                    if (gatt.readCharacteristic(ch)) {
                     BleGattQueue.DispatchOutcome.Started
                 } else {
                     BleGattQueue.DispatchOutcome.Failed(reason = "readCharacteristic returned false")
@@ -56,9 +69,9 @@ internal class AndroidGattSession(
             }
 
             is BleGattQueue.Operation.WriteCharacteristic -> {
-                val ch = op.characteristic ?: resolveCharacteristic(op.targetUuid)
-                    ?: return BleGattQueue.DispatchOutcome.Failed(reason = "missing characteristic")
-                val resolvedWriteType = when (op.writeType) {
+                    val ch = resolveCharacteristic(op.targetUuid)
+                        ?: return BleGattQueue.DispatchOutcome.Failed(reason = "missing characteristic")
+                    val resolvedWriteType = when (op.writeType) {
                     BluetoothGattCharacteristic.WRITE_TYPE_NO_RESPONSE ->
                         BluetoothGattCharacteristic.WRITE_TYPE_NO_RESPONSE
                     BluetoothGattCharacteristic.WRITE_TYPE_SIGNED ->
@@ -86,8 +99,8 @@ internal class AndroidGattSession(
             }
 
             is BleGattQueue.Operation.WriteDescriptor -> {
-                val desc = op.descriptor ?: resolveDescriptor(op.targetUuid)
-                    ?: return BleGattQueue.DispatchOutcome.Failed(reason = "missing descriptor")
+                    val desc = resolveDescriptor(op.targetUuid)
+                        ?: return BleGattQueue.DispatchOutcome.Failed(reason = "missing descriptor")
                 if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
                     val status = gatt.writeDescriptor(desc, op.payload)
                     if (status == BluetoothStatusCodes.SUCCESS) {
@@ -110,40 +123,15 @@ internal class AndroidGattSession(
     }
 }
 
-internal class AndroidBlePlatform(
+internal class AndroidBleTransport(
     private val appContext: Context
-) : ClusterBleManager.BlePlatform {
+) : BleTransport {
     private val mainHandler = Handler(Looper.getMainLooper())
     private val bluetoothManager =
         appContext.getSystemService(Context.BLUETOOTH_SERVICE) as BluetoothManager
 
-    override val timeoutScheduler: BleGattQueue.TimeoutScheduler =
-        HandlerTimeoutScheduler(mainHandler)
-
     private var scanner: BluetoothLeScanner? = null
     private var activeScanCallback: ScanCallback? = null
-
-    override fun nowMs(): Long = System.currentTimeMillis()
-
-    override fun runOnMain(block: () -> Unit) {
-        if (Looper.myLooper() == Looper.getMainLooper()) {
-            block()
-        } else {
-            mainHandler.post(block)
-        }
-    }
-
-    override fun postMain(block: () -> Unit) {
-        mainHandler.post(block)
-    }
-
-    override fun postDelayed(delayMs: Long, task: Runnable) {
-        mainHandler.postDelayed(task, delayMs)
-    }
-
-    override fun removeCallbacks(task: Runnable) {
-        mainHandler.removeCallbacks(task)
-    }
 
     override fun isBluetoothSupported(): Boolean = bluetoothManager.adapter != null
 
@@ -155,11 +143,11 @@ internal class AndroidBlePlatform(
 
     @SuppressLint("MissingPermission")
     override fun startScan(
-        onFound: (ClusterBleManager.BleDeviceHandle, String?, Int) -> Unit,
+        onFound: (BleDevice, String?, Int) -> Unit,
         onFailed: (Int) -> Unit
-    ): ClusterBleManager.ScanStartResult {
-        val adapter: BluetoothAdapter = bluetoothManager.adapter ?: return ClusterBleManager.ScanStartResult.ScannerUnavailable
-        val leScanner = adapter.bluetoothLeScanner ?: return ClusterBleManager.ScanStartResult.ScannerUnavailable
+    ): ScanStartResult {
+        val adapter: BluetoothAdapter = bluetoothManager.adapter ?: return ScanStartResult.ScannerUnavailable
+        val leScanner = adapter.bluetoothLeScanner ?: return ScanStartResult.ScannerUnavailable
 
         val filters = listOf(
             ScanFilter.Builder()
@@ -203,10 +191,10 @@ internal class AndroidBlePlatform(
         activeScanCallback = callback
         return try {
             leScanner.startScan(filters, settings, callback)
-            ClusterBleManager.ScanStartResult.Started
+            ScanStartResult.Started
         } catch (sec: SecurityException) {
             activeScanCallback = null
-            ClusterBleManager.ScanStartResult.SecurityError(sec.message)
+            ScanStartResult.SecurityError(sec.message)
         }
     }
 
@@ -223,19 +211,22 @@ internal class AndroidBlePlatform(
     }
 
     @SuppressLint("MissingPermission")
-    override fun connectGatt(device: ClusterBleManager.BleDeviceHandle, listener: ClusterBleManager.GattLinkListener): ClusterBleManager.GattLinkHandle? {
+    override fun connect(
+        device: BleDevice,
+        onEvent: (TransportLink, TransportEvent) -> Unit
+    ): TransportLink? {
         val androidDevice = (device as? AndroidBleDevice)?.device ?: return null
-        var handle: AndroidGattLinkHandle? = null
+        var handle: AndroidGattLink? = null
         val gattCallback = object : BluetoothGattCallback() {
             override fun onConnectionStateChange(gatt: BluetoothGatt, status: Int, newState: Int) {
                 mainHandler.post {
                     val current = handle ?: return@post
                     if (newState == BluetoothProfile.STATE_CONNECTED && status == BluetoothGatt.GATT_SUCCESS) {
-                        listener.onConnected(current)
+                        onEvent(current, TransportEvent.Connected)
                     } else if (newState == BluetoothProfile.STATE_CONNECTING && status == BluetoothGatt.GATT_SUCCESS) {
                         // Transient connecting event; wait for CONNECTED or DISCONNECTED.
                     } else {
-                        listener.onDisconnected(current, status)
+                        onEvent(current, TransportEvent.Disconnected(status))
                     }
                 }
             }
@@ -243,14 +234,14 @@ internal class AndroidBlePlatform(
             override fun onMtuChanged(gatt: BluetoothGatt, mtu: Int, status: Int) {
                 mainHandler.post {
                     val current = handle ?: return@post
-                    listener.onMtuChanged(current, mtu, status)
+                    onEvent(current, TransportEvent.MtuChanged(mtu, status))
                 }
             }
 
             override fun onServicesDiscovered(gatt: BluetoothGatt, status: Int) {
                 mainHandler.post {
                     val current = handle ?: return@post
-                    listener.onServicesDiscovered(current, status)
+                    onEvent(current, TransportEvent.ServicesDiscovered(status))
                 }
             }
 
@@ -262,7 +253,7 @@ internal class AndroidBlePlatform(
             ) {
                 mainHandler.post {
                     val current = handle ?: return@post
-                    listener.onCharacteristicRead(current, characteristic.uuid, value, status)
+                    onEvent(current, TransportEvent.CharacteristicRead(characteristic.uuid, value, status))
                 }
             }
 
@@ -277,7 +268,7 @@ internal class AndroidBlePlatform(
                     val copy = characteristic.value?.copyOf() ?: ByteArray(0)
                     mainHandler.post {
                         val current = handle ?: return@post
-                        listener.onCharacteristicRead(current, characteristic.uuid, copy, status)
+                        onEvent(current, TransportEvent.CharacteristicRead(characteristic.uuid, copy, status))
                     }
                 }
             }
@@ -289,7 +280,7 @@ internal class AndroidBlePlatform(
             ) {
                 mainHandler.post {
                     val current = handle ?: return@post
-                    listener.onCharacteristicChanged(current, characteristic.uuid, value)
+                    onEvent(current, TransportEvent.CharacteristicChanged(characteristic.uuid, value))
                 }
             }
 
@@ -303,7 +294,7 @@ internal class AndroidBlePlatform(
                     val copy = characteristic.value?.copyOf() ?: ByteArray(0)
                     mainHandler.post {
                         val current = handle ?: return@post
-                        listener.onCharacteristicChanged(current, characteristic.uuid, copy)
+                        onEvent(current, TransportEvent.CharacteristicChanged(characteristic.uuid, copy))
                     }
                 }
             }
@@ -315,7 +306,7 @@ internal class AndroidBlePlatform(
             ) {
                 mainHandler.post {
                     val current = handle ?: return@post
-                    listener.onCharacteristicWrite(current, characteristic.uuid, status)
+                    onEvent(current, TransportEvent.CharacteristicWrite(characteristic.uuid, status))
                 }
             }
 
@@ -326,7 +317,7 @@ internal class AndroidBlePlatform(
             ) {
                 mainHandler.post {
                     val current = handle ?: return@post
-                    listener.onDescriptorWrite(current, descriptor.characteristic.uuid, status)
+                    onEvent(current, TransportEvent.DescriptorWrite(descriptor.characteristic.uuid, status))
                 }
             }
         }
@@ -341,7 +332,7 @@ internal class AndroidBlePlatform(
         } catch (_: SecurityException) {
             null
         } ?: return null
-        handle = AndroidGattLinkHandle(appContext, gatt)
+        handle = AndroidGattLink(appContext, gatt)
         return handle
     }
 
@@ -361,14 +352,14 @@ internal class AndroidBlePlatform(
 
 internal class AndroidBleDevice(
     val device: BluetoothDevice
-) : ClusterBleManager.BleDeviceHandle {
+) : BleDevice {
     override val address: String get() = device.address
 }
 
-internal class AndroidGattLinkHandle(
+internal class AndroidGattLink(
     private val appContext: Context,
     private val gatt: BluetoothGatt
-) : ClusterBleManager.GattLinkHandle {
+) : TransportLink {
     private var navChar: BluetoothGattCharacteristic? = null
     private var telemetryChar: BluetoothGattCharacteristic? = null
     private var batteryChar: BluetoothGattCharacteristic? = null
@@ -391,7 +382,7 @@ internal class AndroidGattLinkHandle(
     @SuppressLint("MissingPermission")
     override fun discoverServices(): Boolean = gatt.discoverServices()
 
-    override fun setupServices(): ClusterBleManager.DiscoveredServices {
+    override fun setupServices(): DiscoveredServices {
         val clusterSvc = gatt.getService(BleConstants.CLUSTER_SERVICE_UUID)
         navChar = clusterSvc?.getCharacteristic(BleConstants.NAV_FRAME_CHAR_UUID)
         telemetryChar = clusterSvc?.getCharacteristic(BleConstants.TELEMETRY_CHAR_UUID)
@@ -399,7 +390,7 @@ internal class AndroidGattLinkHandle(
         val batterySvc = gatt.getService(BleConstants.BATTERY_SERVICE_UUID)
         batteryChar = batterySvc?.getCharacteristic(BleConstants.BATTERY_LEVEL_CHAR_UUID)
 
-        return ClusterBleManager.DiscoveredServices(
+        return DiscoveredServices(
             hasNav = navChar != null,
             hasTelemetry = telemetryChar != null,
             hasBattery = batteryChar != null
@@ -410,17 +401,18 @@ internal class AndroidGattLinkHandle(
     override fun prepareEnableNotifications(
         charUuid: UUID,
         label: String
-    ): ClusterBleManager.NotificationPrepResult {
+    ): NotificationPrepResult {
         val characteristic = characteristicFor(charUuid)
-            ?: return ClusterBleManager.NotificationPrepResult.Failed("Missing characteristic for $label")
+            ?: return NotificationPrepResult.Failed("Missing characteristic for $label")
         if (!gatt.setCharacteristicNotification(characteristic, true)) {
-            return ClusterBleManager.NotificationPrepResult.Failed("setCharacteristicNotification failed for $label")
+            return NotificationPrepResult.Failed("setCharacteristicNotification failed for $label")
         }
-        val cccd = characteristic.getDescriptor(BleConstants.CCCD_UUID)
-            ?: return ClusterBleManager.NotificationPrepResult.Failed("Missing 0x2902 CCCD on $label")
-        return ClusterBleManager.NotificationPrepResult.Ready(
+        if (characteristic.getDescriptor(BleConstants.CCCD_UUID) == null) {
+            return NotificationPrepResult.Failed("Missing 0x2902 CCCD on $label")
+        }
+        return NotificationPrepResult.Ready(
             BleGattQueue.Operation.WriteDescriptor(
-                descriptor = cccd,
+                targetUuid = charUuid,
                 payload = BluetoothGattDescriptor.ENABLE_NOTIFICATION_VALUE,
                 label = label
             )

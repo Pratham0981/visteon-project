@@ -1,14 +1,12 @@
 package com.visteon.cluster.companion.ble
 
-import android.bluetooth.BluetoothGatt
-import android.bluetooth.BluetoothGattCharacteristic
-import android.bluetooth.BluetoothGattDescriptor
 import java.util.ArrayDeque
 import java.util.UUID
 
 /**
- * Serializes BluetoothGatt operations so at most one read, write, or CCCD write
- * is in flight at any instant, matching Android's single-in-flight GATT contract.
+ * Serializes GATT operations so at most one read, write, or CCCD write is in
+ * flight at any instant, matching Android's single-in-flight GATT contract.
+ * The queue holds no Android types; a [GattSession] performs each operation.
  *
  * Each attached GATT link has a distinct monotonic [sessionId]. Once an operation
  * times out, the current session is marked wedged, pending work is dropped, no
@@ -80,20 +78,15 @@ class BleGattQueue internal constructor(
         ) : DescriptorWriteOutcome()
     }
 
+    /** Operations name their target by characteristic UUID only; the adapter resolves it to a GATT object. */
     sealed class Operation(
         val kind: OpKind,
         val targetUuid: UUID,
         val coalesceKey: String? = null
     ) {
         class ReadCharacteristic(
-            targetUuid: UUID,
-            val characteristic: BluetoothGattCharacteristic? = null
-        ) : Operation(OpKind.READ_CHAR, targetUuid) {
-            constructor(characteristic: BluetoothGattCharacteristic) : this(
-                targetUuid = characteristic.uuid,
-                characteristic = characteristic
-            )
-        }
+            targetUuid: UUID
+        ) : Operation(OpKind.READ_CHAR, targetUuid)
 
         class WriteCharacteristic(
             targetUuid: UUID,
@@ -101,52 +94,19 @@ class BleGattQueue internal constructor(
             val writeType: Int = WRITE_TYPE_DEFAULT,
             coalesceKey: String? = null,
             val label: String = "write",
-            val tag: Any? = null,
-            val characteristic: BluetoothGattCharacteristic? = null
-        ) : Operation(OpKind.WRITE_CHAR, targetUuid, coalesceKey) {
-            constructor(
-                characteristic: BluetoothGattCharacteristic,
-                payload: ByteArray,
-                writeType: Int,
-                coalesceKey: String? = null,
-                label: String = "write",
-                tag: Any? = null
-            ) : this(
-                targetUuid = characteristic.uuid,
-                payload = payload,
-                writeType = writeType,
-                coalesceKey = coalesceKey,
-                label = label,
-                tag = tag,
-                characteristic = characteristic
-            )
-        }
+            val tag: Any? = null
+        ) : Operation(OpKind.WRITE_CHAR, targetUuid, coalesceKey)
 
         class WriteDescriptor(
             targetUuid: UUID,
             val payload: ByteArray,
             val label: String = "cccd",
-            val descriptor: BluetoothGattDescriptor? = null,
             val attempt: Int = 1
         ) : Operation(OpKind.WRITE_DESC, targetUuid) {
-            constructor(
-                descriptor: BluetoothGattDescriptor,
-                payload: ByteArray,
-                label: String = "cccd",
-                attempt: Int = 1
-            ) : this(
-                targetUuid = descriptor.characteristic.uuid,
-                payload = payload,
-                label = label,
-                descriptor = descriptor,
-                attempt = attempt
-            )
-
             fun retry(): WriteDescriptor = WriteDescriptor(
                 targetUuid = targetUuid,
                 payload = payload,
                 label = label,
-                descriptor = descriptor,
                 attempt = attempt + 1
             )
         }
