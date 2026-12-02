@@ -1,12 +1,8 @@
 package com.visteon.cluster.companion.ble
 
-import android.annotation.SuppressLint
 import android.bluetooth.BluetoothGatt
 import android.bluetooth.BluetoothGattCharacteristic
 import android.bluetooth.BluetoothGattDescriptor
-import android.bluetooth.BluetoothStatusCodes
-import android.os.Build
-import android.os.Handler
 import java.util.ArrayDeque
 import java.util.UUID
 
@@ -30,18 +26,6 @@ class BleGattQueue internal constructor(
     internal interface TimeoutScheduler {
         fun schedule(delayMs: Long, task: Runnable)
         fun cancel(task: Runnable)
-    }
-
-    internal class HandlerTimeoutScheduler(
-        private val handler: Handler
-    ) : TimeoutScheduler {
-        override fun schedule(delayMs: Long, task: Runnable) {
-            handler.postDelayed(task, delayMs)
-        }
-
-        override fun cancel(task: Runnable) {
-            handler.removeCallbacks(task)
-        }
     }
 
     internal sealed class DispatchOutcome {
@@ -355,79 +339,6 @@ class BleGattQueue internal constructor(
         is Operation.ReadCharacteristic -> "read(${op.targetUuid.toString().take(8)})"
         is Operation.WriteCharacteristic -> op.label
         is Operation.WriteDescriptor -> op.label
-    }
-
-    internal class AndroidGattSession(
-        private val gatt: BluetoothGatt,
-        private val resolveCharacteristic: (UUID) -> BluetoothGattCharacteristic? = { null },
-        private val resolveDescriptor: (UUID) -> BluetoothGattDescriptor? = { null }
-    ) : GattSession {
-        @SuppressLint("MissingPermission")
-        override fun dispatch(op: Operation): DispatchOutcome {
-            return when (op) {
-                is Operation.ReadCharacteristic -> {
-                    val ch = op.characteristic ?: resolveCharacteristic(op.targetUuid)
-                        ?: return DispatchOutcome.Failed(reason = "missing characteristic")
-                    if (gatt.readCharacteristic(ch)) {
-                        DispatchOutcome.Started
-                    } else {
-                        DispatchOutcome.Failed(reason = "readCharacteristic returned false")
-                    }
-                }
-
-                is Operation.WriteCharacteristic -> {
-                    val ch = op.characteristic ?: resolveCharacteristic(op.targetUuid)
-                        ?: return DispatchOutcome.Failed(reason = "missing characteristic")
-                    val resolvedWriteType = when (op.writeType) {
-                        BluetoothGattCharacteristic.WRITE_TYPE_NO_RESPONSE ->
-                            BluetoothGattCharacteristic.WRITE_TYPE_NO_RESPONSE
-                        BluetoothGattCharacteristic.WRITE_TYPE_SIGNED ->
-                            BluetoothGattCharacteristic.WRITE_TYPE_SIGNED
-                        else -> BluetoothGattCharacteristic.WRITE_TYPE_DEFAULT
-                    }
-                    if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
-                        val status = gatt.writeCharacteristic(ch, op.payload, resolvedWriteType)
-                        if (status == BluetoothStatusCodes.SUCCESS) {
-                            DispatchOutcome.Started
-                        } else {
-                            DispatchOutcome.Failed(status = status, reason = "status=$status")
-                        }
-                    } else {
-                        @Suppress("DEPRECATION")
-                        ch.value = op.payload
-                        ch.writeType = resolvedWriteType
-                        @Suppress("DEPRECATION")
-                        if (gatt.writeCharacteristic(ch)) {
-                            DispatchOutcome.Started
-                        } else {
-                            DispatchOutcome.Failed(reason = "writeCharacteristic returned false")
-                        }
-                    }
-                }
-
-                is Operation.WriteDescriptor -> {
-                    val desc = op.descriptor ?: resolveDescriptor(op.targetUuid)
-                        ?: return DispatchOutcome.Failed(reason = "missing descriptor")
-                    if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
-                        val status = gatt.writeDescriptor(desc, op.payload)
-                        if (status == BluetoothStatusCodes.SUCCESS) {
-                            DispatchOutcome.Started
-                        } else {
-                            DispatchOutcome.Failed(status = status, reason = "status=$status")
-                        }
-                    } else {
-                        @Suppress("DEPRECATION")
-                        desc.value = op.payload
-                        @Suppress("DEPRECATION")
-                        if (gatt.writeDescriptor(desc)) {
-                            DispatchOutcome.Started
-                        } else {
-                            DispatchOutcome.Failed(reason = "writeDescriptor returned false")
-                        }
-                    }
-                }
-            }
-        }
     }
 
     companion object {
