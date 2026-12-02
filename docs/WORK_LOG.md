@@ -311,3 +311,42 @@ Verify the ESP32-S3 bench board boots, initializes `NimBLE`, advertises cleanly 
 
 
 
+
+---
+
+## Android Refactor — One Seam for the Bluetooth Link (2026-12-02)
+
+### Goal
+Improvement 1 from `docs/HANDOFF_ANDROID_ARCHITECTURE.md`: bring the Android Bluetooth code together behind one small seam without changing how the app behaves. Gemini's review had found 5 of its 10 Android bugs (T3-01..04, T4-03) in the hand-off between the connection logic and Android Bluetooth (stale callbacks, wrong order, wrong thread).
+
+### Design (agreed with the user)
+- **Seam level "one link":** the manager says only start, stop, send, refresh, and gets events back (ready, scanning, disconnected, value received, write acknowledged, log, and a few more).
+- **All 5 timers** (scan 12 s, connect 10 s, MTU 3.5 s, discovery 8 s, one operation 4 s) moved behind the seam.
+- Public surface of `ClusterBleManager` is unchanged, so `ClusterBleService.kt` and `MainActivity.kt` needed no edits.
+
+### Changes (commits on `main`)
+- **`4f0eea1`** Removed `BleGattQueue` members with no caller (`attachGatt()`, `currentSessionId()`, the public `Handler` constructor, `onDescriptorWrite()`) and the test-only getters (`hasInFlight()`, `pendingCount()`, `onCharacteristicRead()`); `clear()` is private. Added the handoff file.
+- **`b3692e6`** Moved all Android Bluetooth code into `AndroidBleAdapter.kt` with no logic change (verified by comparing the moved code with the original).
+- **`9342038`** New shape:
+  - `ClusterBleManager.kt` (`1087` -> `220` lines): screen state only; maps `BleLinkEvent` to `ClusterBleUiState` and decodes values.
+  - `BleLink.kt` (new): the link module. Scanning, connecting, MTU request, service discovery, one GATT operation in flight, all timers, the recovery counter, and one place (`BleLinkController.onTransportEvent`) that drops callbacks from a replaced connection. Navigation frames are cut to the MTU at the moment they are queued.
+  - Two plug-in points used only inside `BleLink`: `BleTransport` (Bluetooth) and `BleClock` (main thread and timers).
+  - `AndroidBleAdapter.kt`: `AndroidMainClock`, `AndroidBleTransport`, `AndroidGattLink`, `AndroidGattSession`. The only file that touches Android Bluetooth classes.
+  - `BleGattQueue.kt`: no Android types any more; keeps its `GattSession` seam.
+- Two intended small differences from before: a callback from a replaced link now always closes that old link (before: only 2 of 8 callbacks did); `requestTelemetryRefresh()` runs at once on the main thread (before: always deferred). `sendNavFrame()` called from another thread still returns `true` before the result is known, as before.
+
+### Verification
+- **Android Gradle:** `:app:testDebugUnitTest` `71/71` passed across `10` classes (`BleGattQueueTest` `5`, new `BleLinkTest` `17`, rewritten `ClusterBleManagerTest` `9`, the other `7` files unchanged at `40`). `lintDebug`: `0` errors, `56` warnings (none in the changed files). `assembleDebug`: success.
+- **Live check on `I2404` (Android 16) with `target_esp32s3_lcd5` on the Waveshare board, after `adb install -r`:**
+  1. Scan & Connect: `Connected`, `Ready (MTU 256)`, peer `Cluster-BLE DC:B4:D9:26:23:BD`.
+  2. Battery `85%` (`12.53 V`), fuel `72%`, standard Battery Level `85%`; Refresh fetched fresh values (`RX 1 -> 2`). The board's simulated values did not change by themselves during the check.
+  3. Demo route: TX `0 -> 17` on start; each Next Step raised TX by one (`17, 18, 19`) with matching `seq`.
+  4. Disconnect ("Disconnected by user", MTU back to `23`), then connect again: TX `27 -> 28` and stayed there; `seq` stayed `27`.
+  5. Bluetooth off during a connection: "Disconnected from Cluster-BLE" and the "Bluetooth Is Turned Off" banner; after Bluetooth on, Scan & Connect reached `Connected` (`MTU 256`) again.
+  6. No crash: no crash lines in `adb logcat`, the app kept the same process id through the whole check, and the newest crash-store entry for the app is from 2026-11-26.
+- Firmware was not changed; host C++ tests and PlatformIO builds were not re-run.
+- Not done: `codebase-memory-mcp` refresh (`index_repository` + `manage_adr`), because the MCP tools were not available in the session that did this work.
+
+### Next
+- Improvements 2 to 5 in `docs/HANDOFF_ANDROID_ARCHITECTURE.md` wait for the user's go-ahead (improvement 2 touches the same files and should come next).
+- Gemini POLISH-02 (`OsmAndAidlClient.connect(forceRebind = true)` should unregister the old callback id before unbinding) is still open.
