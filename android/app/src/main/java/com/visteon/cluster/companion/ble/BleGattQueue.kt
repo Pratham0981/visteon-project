@@ -127,7 +127,6 @@ class BleGattQueue internal constructor(
     private var activeSessionId: Long = 0L
     private var nextSessionId: Long = 1L
     private var nextOpToken: Long = 1L
-    @Volatile
     private var sessionWedged: Boolean = false
 
     private val timeoutRunnable = Runnable {
@@ -149,8 +148,6 @@ class BleGattQueue internal constructor(
         sessionWedged = false
         return activeSessionId
     }
-
-    fun isSessionWedged(): Boolean = sessionWedged
 
     fun enqueue(op: Operation): Boolean {
         if (activeSession == null || sessionWedged) {

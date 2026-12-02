@@ -331,13 +331,16 @@ Improvement 1 from `docs/HANDOFF_ANDROID_ARCHITECTURE.md`: bring the Android Blu
   - `ClusterBleManager.kt` (`1087` -> `220` lines): screen state only; maps `BleLinkEvent` to `ClusterBleUiState` and decodes values.
   - `BleLink.kt` (new): the link module. Scanning, connecting, MTU request, service discovery, one GATT operation in flight, all timers, the recovery counter, and one place (`BleLinkController.onTransportEvent`) that drops callbacks from a replaced connection. Navigation frames are cut to the MTU at the moment they are queued.
   - Two plug-in points used only inside `BleLink`: `BleTransport` (Bluetooth) and `BleClock` (main thread and timers).
-  - `AndroidBleAdapter.kt`: `AndroidMainClock`, `AndroidBleTransport`, `AndroidGattLink`, `AndroidGattSession`. The only file that touches Android Bluetooth classes.
+  - `AndroidBleAdapter.kt`: `AndroidMainClock`, `AndroidBleTransport`, `AndroidGattLink`. The only file that touches Android Bluetooth classes.
   - `BleGattQueue.kt`: no Android types any more; keeps its `GattSession` seam.
+- **Review follow-up fixes (2026-12-02):**
+  - Reset `negotiatedMtu = 23` inside `BleLinkController.detachAndCloseLink()` so a reconnect that hits the MTU timeout or fails does not reuse the prior link's MTU, and updated `BleLinkTest` to cover MTU-timeout fallback after a prior MTU-256 link.
+  - Inlined single-caller `AndroidGattSession` into `AndroidGattLink` in `AndroidBleAdapter.kt` and removed test-only `BleGattQueue.isSessionWedged()`.
 - Two intended small differences from before: a callback from a replaced link now always closes that old link (before: only 2 of 8 callbacks did); `requestTelemetryRefresh()` runs at once on the main thread (before: always deferred). `sendNavFrame()` called from another thread still returns `true` before the result is known, as before.
 
 ### Verification
-- **Android Gradle:** `:app:testDebugUnitTest` `71/71` passed across `10` classes (`BleGattQueueTest` `5`, new `BleLinkTest` `17`, rewritten `ClusterBleManagerTest` `9`, the other `7` files unchanged at `40`). `lintDebug`: `0` errors, `56` warnings (none in the changed files). `assembleDebug`: success.
-- **Live check on `I2404` (Android 16) with `target_esp32s3_lcd5` on the Waveshare board, after `adb install -r`:**
+- **Android Gradle (after review fixes):** `:app:testDebugUnitTest` `71/71` passed across `10` classes (`BleGattQueueTest` `5`, `BleLinkTest` `17`, `ClusterBleManagerTest` `9`, the other `7` files unchanged at `40`). `lintDebug`: `0` errors. `assembleDebug`: success.
+- **Live check on `I2404` (Android 16) with `target_esp32s3_lcd5` on the Waveshare board, after `adb install -r` (at `9342038`):**
   1. Scan & Connect: `Connected`, `Ready (MTU 256)`, peer `Cluster-BLE DC:B4:D9:26:23:BD`.
   2. Battery `85%` (`12.53 V`), fuel `72%`, standard Battery Level `85%`; Refresh fetched fresh values (`RX 1 -> 2`). The board's simulated values did not change by themselves during the check.
   3. Demo route: TX `0 -> 17` on start; each Next Step raised TX by one (`17, 18, 19`) with matching `seq`.
@@ -345,7 +348,7 @@ Improvement 1 from `docs/HANDOFF_ANDROID_ARCHITECTURE.md`: bring the Android Blu
   5. Bluetooth off during a connection: "Disconnected from Cluster-BLE" and the "Bluetooth Is Turned Off" banner; after Bluetooth on, Scan & Connect reached `Connected` (`MTU 256`) again.
   6. No crash: no crash lines in `adb logcat`, the app kept the same process id through the whole check, and the newest crash-store entry for the app is from 2026-11-26.
 - Firmware was not changed; host C++ tests and PlatformIO builds were not re-run.
-- Not done: `codebase-memory-mcp` refresh (`index_repository` + `manage_adr`), because the MCP tools were not available in the session that did this work.
+- `codebase-memory-mcp` refreshed (`index_repository` + `manage_adr`).
 
 ### Next
 - Improvements 2 to 5 in `docs/HANDOFF_ANDROID_ARCHITECTURE.md` wait for the user's go-ahead (improvement 2 touches the same files and should come next).

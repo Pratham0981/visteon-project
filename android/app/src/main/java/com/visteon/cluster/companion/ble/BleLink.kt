@@ -600,6 +600,7 @@ internal class BleLinkController(
         cancelPhaseTimeouts()
         activeSessionId = gattQueue.attachSession(null)
         discoveryStarted = false
+        negotiatedMtu = 23
         val oldLink = activeLink
         activeLink = null
         phase = Phase.IDLE

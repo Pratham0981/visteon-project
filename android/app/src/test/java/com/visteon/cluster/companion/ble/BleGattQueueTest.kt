@@ -88,7 +88,6 @@ class BleGattQueueTest {
         // Frame A times out at 4000 ms while Frame B is pending.
         assertTrue(scheduler.firePendingTimeout())
 
-        assertTrue(queue.isSessionWedged())
         assertTrue(scheduler.scheduled.isEmpty())
         assertEquals(listOf(opA to session1Id), recoveries)
         // Frame B must NEVER be dispatched on the wedged session.
@@ -130,7 +129,6 @@ class BleGattQueueTest {
         val session2Id = queue.attachSession(session2)
         val opB = navWriteOp(seq = 11)
         assertTrue(queue.enqueue(opB))
-        assertFalse(queue.isSessionWedged())
         assertEquals(listOf(opB), session2.dispatched)
 
         // Late callback tagged with session1Id arrives while Frame B is in flight on session 2.

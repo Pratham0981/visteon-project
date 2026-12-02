@@ -521,13 +521,18 @@ class BleLinkTest {
         val link1 = h.connectToReady(mtu = BleConstants.PREFERRED_MTU)
         val longStreet = "Very Long Street Name Exceeding Twenty Byte ATT Payload Limit"
 
-        // The caller is on a background thread, just before the link is replaced by one with MTU 23.
+        // The caller is on a background thread, just before the link falls back to MTU 23 on reconnect.
         h.clock.runOffMain { assertTrue(h.link.sendNav(navFrame(seq = 5, street = longStreet))) }
         assertTrue(link1.dispatched.isEmpty())
 
         link1.emit(TransportEvent.Disconnected(BleGattQueue.STATUS_SUCCESS))
         h.link.start()
-        val link2 = h.connectToReady(mtu = 23)
+        h.transport.scanOnFound!!(FakeBleDevice(), BleConstants.DEVICE_NAME, -55)
+        val link2 = h.transport.links.last()
+        link2.emit(TransportEvent.Connected)
+        h.clock.advance(BleConstants.MTU_TIMEOUT_MS)
+        link2.emit(TransportEvent.ServicesDiscovered(BleGattQueue.STATUS_SUCCESS))
+        assertEquals(BleLinkEvent.Ready(mtu = 23), h.status())
         h.clock.runQueuedMainBlocks()
 
         val sent = link2.dispatched.single() as BleGattQueue.Operation.WriteCharacteristic
