@@ -58,3 +58,9 @@ Active work log for the Digital Instrument Cluster BLE subsystem. Detailed logs 
 - **Android Gradle (`d7709fc`):** `:app:testDebugUnitTest` `71/71` passed across `10` classes (`BleGattQueueTest` `5`, `BleLinkTest` `17`, `ClusterBleManagerTest` `9`, other `7` files unchanged at `40`); `lintDebug` `0` errors; `assembleDebug` `BUILD SUCCESSFUL`.
 - **Live phone check on `I2404` (`9342038`):** All 6 checks passed (MTU 256 connect, telemetry read/refresh, demo route TX/seq, disconnect/reconnect replay, Bluetooth off/on recovery, zero crashes in `logcat`).
 - **Not re-run:** Host C++ tests, PlatformIO builds (firmware unchanged), and post-`d7709fc` live phone check.
+
+## End-to-end project review (2026-12-02)
+
+Reviewed `main` at `7eaa078` against FR-1 through FR-6. The [project report](PROJECT_REPORT.md) records the two data paths, prior hardware evidence and the open ADS1115 milestone.
+
+Both firmware build environments passed. The host suite passed 14/14 and Android passed 71/71 across 10 suites. Android debug assembly succeeded and lint reported 0 errors and 56 warnings. A host check passed real Kotlin-encoded 14-, 20- and 74-byte navigation frames into the firmware decoder and returned C++-encoded low-preset telemetry to the Android decoder. Device evidence comes from the earlier target and phone runs above.
