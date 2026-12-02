@@ -64,3 +64,17 @@ Active work log for the Digital Instrument Cluster BLE subsystem. Detailed logs 
 Reviewed `main` at `7eaa078` against FR-1 through FR-6. The [project report](PROJECT_REPORT.md) records the two data paths, prior hardware evidence and the open ADS1115 milestone.
 
 Both firmware build environments passed. The host suite passed 14/14 and Android passed 71/71 across 10 suites. Android debug assembly succeeded and lint reported 0 errors and 56 warnings. A host check passed real Kotlin-encoded 14-, 20- and 74-byte navigation frames into the firmware decoder and returned C++-encoded low-preset telemetry to the Android decoder. Device evidence comes from the earlier target and phone runs above.
+
+## Code review, pass 1 of 6 | Firmware startup and recovery (2026-12-02)
+
+Reviewed source baseline `c09d2ac`. The three startup findings were already listed in [BACKLOG.md](BACKLOG.md). This pass checked the failure branches and reproduced the first finding on the host.
+
+| Trigger | Consequence | Evidence |
+|---|---|---|
+| BLE initialization returns false | After drawing the startup error once, the main loop stops processing USB commands and refreshing the dashboard until reboot. | Ran production `setup()` and `loop()` with stubbed peripherals and a pending `help` command. Over 40 iterations, the failure case made zero serial polls, issued zero further render calls and never retried BLE. The success control consumed the command and issued 40 render calls. [Main loop](../src/main.cpp) |
+| BLE initialization fails after NimBLE starts | The failure handler deletes the application queues and clears pointers while NimBLE retains its host and any server it created. A future retry would inherit that partial setup. | Traced the advertising-start failure through `cleanupInitFailure()` and checked the ownership and deinitialization paths in the installed NimBLE-Arduino 2.5.2 source. [BLE service](../src/ble_nav_service.cpp) |
+| LCD board initialization fails after canvas allocation | BLE-only operation retains 768,000 bytes of unused PSRAM and the board object if allocated. | Traced board initialization, missing LCD and board startup failure returns after allocation. [LCD startup](../src/cluster_display.cpp) |
+
+The 14 existing host tests passed. They exercise protocol and scheduler logic. Device-level failure behavior remains unmeasured.
+
+**Review sequence.** 1. Firmware startup and recovery (complete). 2. Firmware BLE callbacks, subscriptions and disconnects. 3. Navigation and telemetry formats, scheduling and parity with Android. 4. LCD rendering and serial input/output. 5. Android BLE connection, queue and service lifecycle. 6. Demo and OsmAnd navigation, UI state and test/build/bridge tooling.
