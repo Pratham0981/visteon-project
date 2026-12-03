@@ -17,14 +17,7 @@
 - Keep all project files inside `/home/pratham/Documents/VISTEON_PRoject`.
 - After every verified milestone: update `docs/WORK_LOG.md`, make a clean `git` commit on `main`, and refresh `codebase-memory-mcp` (`index_repository` + `manage_adr`).
 
-## Google Drive Collaboration Bridge
-- **Before starting a new task:** Run `./bridge-sync.sh` and read `.bridge/out/GEMINI_REVIEW.txt` if present. Prioritize fixing critical bugs or architectural blockers listed there before adding new features.
-- **After finishing a task OR after 2 consecutive test/build failures:**
-  1. Save the relevant test/build output to `.bridge/in/TEST_LOG.txt`.
-  2. Update `.bridge/in/HANDOFF.txt` with 3 brief sections: `Completed`, `Needs Review / Open Questions`, and `Working On Next`.
-  3. Run `./bridge-sync.sh`.
-  4. Tell the user: `"Synced to Drive. Ping Gemini to review VISTEON_PRoject."` and proceed to the next independent task immediately (except hardware flashing steps, which still require user confirmation).
-- **Security rule:** Never write secrets, tokens, API keys, or `.env` contents into `.bridge/in/`.
+
 
 ## Context Pointers
 - **Current baseline:** Step 5A (`800×480` Waveshare RGB LCD, `9c0db0f`) + Android `BleLink` refactor (`d7709fc`: `71/71` unit tests, `lintDebug` `0` errors).
