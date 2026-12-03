@@ -106,6 +106,23 @@ internal class NavStatePublisher(
     }
 }
 
+internal fun handleScanAndConnectStart(
+    hasPermissions: Boolean,
+    isLocationEnabled: Boolean,
+    isBluetoothEnabled: Boolean,
+    promoteToForeground: () -> Boolean,
+    startScanAndConnect: () -> Unit,
+    isDisconnected: () -> Boolean,
+    onInactiveCleanup: () -> Unit
+) {
+    if (hasPermissions && isLocationEnabled && isBluetoothEnabled && promoteToForeground()) {
+        startScanAndConnect()
+    }
+    if (isDisconnected()) {
+        onInactiveCleanup()
+    }
+}
+
 class ClusterBleService : Service() {
 
     inner class LocalBinder : Binder() {
@@ -183,19 +200,19 @@ class ClusterBleService : Service() {
         lastStartId = startId
         when (intent?.action) {
             ACTION_SCAN_AND_CONNECT -> {
-                val promoted = promoteToForegroundIfPermitted()
-                if (promoted &&
-                    BlePermissions.hasBlePermissions(this) &&
-                    BlePermissions.isLocationEnabledForBle(this) &&
-                    bleManager.isBluetoothEnabled()
-                ) {
-                    bleManager.startScanAndConnect()
-                }
-                if (bleManager.state.value.connectionState == ConnectionState.DISCONNECTED) {
-                    hasActiveBleSession = false
-                    stopForegroundCompat()
-                    stopSelfCompat()
-                }
+                handleScanAndConnectStart(
+                    hasPermissions = BlePermissions.hasBlePermissions(this),
+                    isLocationEnabled = BlePermissions.isLocationEnabledForBle(this),
+                    isBluetoothEnabled = bleManager.isBluetoothEnabled(),
+                    promoteToForeground = ::promoteToForegroundIfPermitted,
+                    startScanAndConnect = { bleManager.startScanAndConnect() },
+                    isDisconnected = { bleManager.state.value.connectionState == ConnectionState.DISCONNECTED },
+                    onInactiveCleanup = {
+                        hasActiveBleSession = false
+                        stopForegroundCompat()
+                        stopSelfCompat()
+                    }
+                )
             }
             ACTION_DISCONNECT -> {
                 disconnect()

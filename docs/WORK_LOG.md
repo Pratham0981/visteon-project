@@ -16,6 +16,7 @@ Active work log for the Digital Instrument Cluster BLE subsystem. Detailed logs 
 | **Step 4D — Full Codebase Audit Fixes** | 2026-12-01 | `c4875ac` | Closed all 25 Gemini audit findings across firmware, Android, and bridge (`56/56` Android, `14/14` C++) |
 | **Step 5A — Waveshare 5" RGB LCD** | 2026-12-01 | `9c0db0f` | `800×480` RGB565 dashboard (`target_esp32s3_lcd5`), vendored libs in `lib_target/`, live OsmAnd~ OTA verified |
 | **Android `BleLink` Seam Refactor** | 2026-12-02 | `4f0eea1`, `b3692e6`, `9342038`, `7bf3dfd`, `d7709fc` | Isolated Android BLE behind `BleLink`/`AndroidBleAdapter.kt` (`71/71` Android tests, `0` lint errors) |
+| **Audit Fixes — Stage 1 (Crash & Safety)** | 2026-12-03 | `C1`, `B2`, `B5`, `D4` | Safe service startup, BT `STATE_TURNING_ON` resume, `fillRect`/`drawText` bounds guard, mirrored `UTURN_RIGHT` (`78/78` Android, `17/17` C++) |
 
 ---
 
@@ -78,3 +79,19 @@ Reviewed source baseline `c09d2ac`. The three startup findings were already list
 The 14 existing host tests passed. They exercise protocol and scheduler logic. Device-level failure behavior remains unmeasured.
 
 **Review sequence.** 1. Firmware startup and recovery (complete). 2. Firmware BLE callbacks, subscriptions and disconnects. 3. Navigation and telemetry formats, scheduling and parity with Android. 4. LCD rendering and serial input/output. 5. Android BLE connection, queue and service lifecycle. 6. Demo and OsmAnd navigation, UI state and test/build/bridge tooling.
+
+---
+
+## Audit Fixes — Stage 1: Immediate Crash & Safety Fixes (2026-12-03)
+
+### Changes Applied (`C1`, `B2`, `B5`, `D4`)
+- **`C1` (`MainActivity.kt`, `ClusterBleService.kt`):** Switched foreground-bound service start in `MainActivity.startBleConnectionFlow()` from `ContextCompat.startForegroundService()` to `startService()`, and updated `ClusterBleService.onStartCommand()` (via `handleScanAndConnectStart()`) to validate BLE permissions, location, and Bluetooth state before calling `promoteToForegroundIfPermitted()` and `startScanAndConnect()`, calling `stopSelfCompat()` safely if promotion fails. Added 3 JVM tests in `ClusterBleServiceTest.kt`.
+- **`D4` (`MainActivity.kt`):** Extracted `ConnectBluetoothTransitions` so `RESULT_OK` from `ACTION_REQUEST_ENABLE` while Bluetooth is still `STATE_TURNING_ON` (`!isBluetoothEnabled()`) keeps `PendingConnectStep.READY_AFTER_BLUETOOTH` instead of resetting to `NONE`, and `bluetoothStateReceiver` resumes `startBleConnectionFlow()` when `BluetoothAdapter.STATE_ON` arrives (and clears on `STATE_OFF`). Added 4 JVM tests in `MainActivityBluetoothFlowTest.kt`.
+- **`B2` (`src/cluster_display.cpp`):** Added early return `if (x0 >= x1 || y0 >= y1) return;` in `fillRect()` after coordinate clamping to prevent `std::fill()` inverted-span UB; added `x >= kWidth || y >= kHeight` early return and `maxWidthPx = std::min(maxWidthPx, kWidth - x)` clamping in `drawText()`.
+- **`B5` (`src/cluster_display.cpp`):** Split `NavManeuver::UTURN_RIGHT` into its own `case` in `drawManeuverIcon()` mirroring all X offsets around `cx`. Added host test suite `tests/test_cluster_display.cpp` (via `CLUSTER_DISPLAY_HOST_TEST=1` hooks in `include/cluster_display.h`) and wired it into `tests/run_host_tests.sh`.
+
+### Verification
+- **Host C++ (`./tests/run_host_tests.sh`):** Passed (`telemetry_scheduler` `8/8`, `telemetry_protocol` `3/3`, `nav_protocol` `3/3`, `test_cluster_display` `3/3` checks).
+- **PlatformIO Builds:** `target_esp32s3_lcd5` `SUCCESS` (`668,373 B` image, `RAM 10.7%`, `Flash 10.0%`); `bench_esp32s3` `SUCCESS` (`583,293 B` image, `RAM 10.3%`, `Flash 17.2%`).
+- **Android Gradle (`lintDebug testDebugUnitTest assembleDebug`):** `BUILD SUCCESSFUL`; `78/78` JVM tests passed across `11` suites (`0` skipped, `0` failed); `lintDebug` `0` errors (`56` existing warnings); `assembleDebug` succeeded.
+- **Not run (requires user confirmation):** Hardware flash (`pio run -t upload`) and phone install (`adb install -r`).

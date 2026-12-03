@@ -172,4 +172,80 @@ class ClusterBleServiceTest {
         assertEquals(1, sentFrames.size)
         assertEquals(1, sentFrames.single().seq)
     }
+
+    @Test
+    fun `scan command skips foreground promotion when preconditions fail and stops safely`() {
+        var promotedCalls = 0
+        var scanCalls = 0
+        var cleanupCalls = 0
+
+        handleScanAndConnectStart(
+            hasPermissions = false,
+            isLocationEnabled = true,
+            isBluetoothEnabled = true,
+            promoteToForeground = {
+                promotedCalls++
+                true
+            },
+            startScanAndConnect = { scanCalls++ },
+            isDisconnected = { true },
+            onInactiveCleanup = { cleanupCalls++ }
+        )
+
+        assertEquals(0, promotedCalls)
+        assertEquals(0, scanCalls)
+        assertEquals(1, cleanupCalls)
+    }
+
+    @Test
+    fun `scan command stops safely without scanning when foreground promotion fails`() {
+        var promotedCalls = 0
+        var scanCalls = 0
+        var cleanupCalls = 0
+
+        handleScanAndConnectStart(
+            hasPermissions = true,
+            isLocationEnabled = true,
+            isBluetoothEnabled = true,
+            promoteToForeground = {
+                promotedCalls++
+                false
+            },
+            startScanAndConnect = { scanCalls++ },
+            isDisconnected = { true },
+            onInactiveCleanup = { cleanupCalls++ }
+        )
+
+        assertEquals(1, promotedCalls)
+        assertEquals(0, scanCalls)
+        assertEquals(1, cleanupCalls)
+    }
+
+    @Test
+    fun `scan command starts scanning when preconditions and foreground promotion succeed`() {
+        var promotedCalls = 0
+        var scanCalls = 0
+        var cleanupCalls = 0
+        var disconnected = true
+
+        handleScanAndConnectStart(
+            hasPermissions = true,
+            isLocationEnabled = true,
+            isBluetoothEnabled = true,
+            promoteToForeground = {
+                promotedCalls++
+                true
+            },
+            startScanAndConnect = {
+                scanCalls++
+                disconnected = false
+            },
+            isDisconnected = { disconnected },
+            onInactiveCleanup = { cleanupCalls++ }
+        )
+
+        assertEquals(1, promotedCalls)
+        assertEquals(1, scanCalls)
+        assertEquals(0, cleanupCalls)
+    }
 }

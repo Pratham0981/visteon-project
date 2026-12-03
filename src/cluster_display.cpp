@@ -1,21 +1,27 @@
 #include "cluster_display.h"
 
-#if defined(CLUSTER_HAS_LCD) && CLUSTER_HAS_LCD
+#if (defined(CLUSTER_HAS_LCD) && CLUSTER_HAS_LCD) || \
+    (defined(CLUSTER_DISPLAY_HOST_TEST) && CLUSTER_DISPLAY_HOST_TEST)
 
-#include <Arduino.h>
 #include <algorithm>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+
+#if defined(CLUSTER_HAS_LCD) && CLUSTER_HAS_LCD
+#include <Arduino.h>
 #include <esp_display_panel.hpp>
 #include <esp_heap_caps.h>
+#endif
 
 namespace cluster_display {
 namespace {
 
 constexpr int kWidth = 800;
 constexpr int kHeight = 480;
+#if defined(CLUSTER_HAS_LCD) && CLUSTER_HAS_LCD
 constexpr size_t kCanvasBytes = static_cast<size_t>(kWidth) * static_cast<size_t>(kHeight) * sizeof(uint16_t);
+#endif
 
 // Automotive dark RGB565 palette.
 constexpr uint16_t kBgColor = 0x0883;      // #0A1018
@@ -129,12 +135,14 @@ constexpr uint8_t kFont5x7[][5] = {
     {0x08, 0x08, 0x2A, 0x1C, 0x08}, // '~'
 };
 
+#if defined(CLUSTER_HAS_LCD) && CLUSTER_HAS_LCD
 esp_panel::board::Board* g_board = nullptr;
 esp_panel::drivers::LCD* g_lcd = nullptr;
-uint16_t* g_canvas = nullptr;
 bool g_ready = false;
 ViewState g_lastRendered{};
 bool g_hasRendered = false;
+#endif
+uint16_t* g_canvas = nullptr;
 
 void fillRect(int x, int y, int w, int h, uint16_t color) {
     if (g_canvas == nullptr || w <= 0 || h <= 0) {
@@ -144,6 +152,9 @@ void fillRect(int x, int y, int w, int h, uint16_t color) {
     const int y0 = std::max(0, y);
     const int x1 = std::min(kWidth, x + w);
     const int y1 = std::min(kHeight, y + h);
+    if (x0 >= x1 || y0 >= y1) {
+        return;
+    }
     for (int row = y0; row < y1; ++row) {
         uint16_t* dst = g_canvas + row * kWidth + x0;
         std::fill(dst, dst + (x1 - x0), color);
@@ -197,7 +208,11 @@ void drawChar(int x, int y, char c, int scale, uint16_t color) {
 }
 
 void drawText(int x, int y, const char* text, int scale, uint16_t color, int maxWidthPx = kWidth) {
-    if (text == nullptr) {
+    if (text == nullptr || scale <= 0 || x >= kWidth || y >= kHeight) {
+        return;
+    }
+    maxWidthPx = std::min(maxWidthPx, kWidth - x);
+    if (maxWidthPx <= 0) {
         return;
     }
     const int step = 6 * scale;
@@ -261,12 +276,18 @@ void drawManeuverIcon(int boxX, int boxY, int boxSize, nav_proto::NavManeuver ma
             drawLineThick(cx + 28, cy, cx + 10, cy + 16, 4, accent);
             break;
         case nav_proto::NavManeuver::UTURN_LEFT:
-        case nav_proto::NavManeuver::UTURN_RIGHT:
             drawLineThick(cx + 18, cy + 34, cx + 18, cy - 18, 4, accent);
             drawLineThick(cx + 18, cy - 18, cx - 18, cy - 18, 4, accent);
             drawLineThick(cx - 18, cy - 18, cx - 18, cy + 22, 4, accent);
             drawLineThick(cx - 18, cy + 22, cx - 32, cy + 6, 4, accent);
             drawLineThick(cx - 18, cy + 22, cx - 4, cy + 6, 4, accent);
+            break;
+        case nav_proto::NavManeuver::UTURN_RIGHT:
+            drawLineThick(cx - 18, cy + 34, cx - 18, cy - 18, 4, accent);
+            drawLineThick(cx - 18, cy - 18, cx + 18, cy - 18, 4, accent);
+            drawLineThick(cx + 18, cy - 18, cx + 18, cy + 22, 4, accent);
+            drawLineThick(cx + 18, cy + 22, cx + 32, cy + 6, 4, accent);
+            drawLineThick(cx + 18, cy + 22, cx + 4, cy + 6, 4, accent);
             break;
         case nav_proto::NavManeuver::ROUNDABOUT:
             drawRectBorder(cx - 24, cy - 24, 48, 48, 6, accent);
@@ -292,6 +313,7 @@ void drawProgressBar(int x, int y, int w, int h, uint8_t pct, uint16_t fillColor
     }
 }
 
+#if defined(CLUSTER_HAS_LCD) && CLUSTER_HAS_LCD
 bool viewEquals(const ViewState& a, const ViewState& b) {
     return a.ble_ready == b.ble_ready &&
            a.ble_connected == b.ble_connected &&
@@ -314,6 +336,7 @@ bool viewEquals(const ViewState& a, const ViewState& b) {
            a.tel.fuel_pct == b.tel.fuel_pct &&
            a.tel.flags == b.tel.flags;
 }
+#endif
 
 void formatDistance(uint32_t meters, char* out, size_t outLen) {
     if (meters >= 1000U) {
@@ -325,65 +348,7 @@ void formatDistance(uint32_t meters, char* out, size_t outLen) {
     }
 }
 
-} // namespace
-
-bool init() {
-    if (g_ready) {
-        return true;
-    }
-
-    g_canvas = static_cast<uint16_t*>(heap_caps_malloc(kCanvasBytes, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT));
-    if (g_canvas == nullptr) {
-        Serial.println("[LCD] ERROR: Failed to allocate 768 KB RGB565 PSRAM canvas");
-        return false;
-    }
-
-    g_board = new esp_panel::board::Board();
-    if (g_board == nullptr || !g_board->init()) {
-        Serial.println("[LCD] ERROR: Waveshare Board init() failed");
-        return false;
-    }
-
-    g_lcd = g_board->getLCD();
-    if (g_lcd == nullptr) {
-        Serial.println("[LCD] ERROR: Board LCD handle is null");
-        return false;
-    }
-
-    auto* lcdBus = g_lcd->getBus();
-    if (lcdBus != nullptr && lcdBus->getBasicAttributes().type == ESP_PANEL_BUS_TYPE_RGB) {
-        static_cast<esp_panel::drivers::BusRGB*>(lcdBus)->configRGB_BounceBufferSize(g_lcd->getFrameWidth() * 10);
-    }
-
-    if (!g_board->begin()) {
-        Serial.println("[LCD] ERROR: Waveshare Board begin() failed");
-        return false;
-    }
-
-    g_ready = true;
-    g_hasRendered = false;
-    Serial.printf("[LCD] Ready: %dx%d RGB565 (PSRAM total=%u B, free=%u B)\n",
-                  g_lcd->getFrameWidth(),
-                  g_lcd->getFrameHeight(),
-                  static_cast<unsigned>(ESP.getPsramSize()),
-                  static_cast<unsigned>(ESP.getFreePsram()));
-    return true;
-}
-
-bool isReady() {
-    return g_ready;
-}
-
-void render(const ViewState& state, bool force) {
-    if (!g_ready || g_lcd == nullptr || g_canvas == nullptr) {
-        return;
-    }
-    if (!force && g_hasRendered && viewEquals(state, g_lastRendered)) {
-        return;
-    }
-    g_lastRendered = state;
-    g_hasRendered = true;
-
+void renderToCanvas(const ViewState& state) {
     fillRect(0, 0, kWidth, kHeight, kBgColor);
 
     // Header bar.
@@ -522,9 +487,96 @@ void render(const ViewState& state, bool force) {
     fillRect(630, 444, 44, 22, 0x07E0); // Green
     fillRect(680, 444, 44, 22, 0x001F); // Blue
     fillRect(730, 444, 44, 22, 0xFFFF); // White
+}
 
+} // namespace
+
+#if defined(CLUSTER_HAS_LCD) && CLUSTER_HAS_LCD
+
+bool init() {
+    if (g_ready) {
+        return true;
+    }
+
+    g_canvas = static_cast<uint16_t*>(heap_caps_malloc(kCanvasBytes, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT));
+    if (g_canvas == nullptr) {
+        Serial.println("[LCD] ERROR: Failed to allocate 768 KB RGB565 PSRAM canvas");
+        return false;
+    }
+
+    g_board = new esp_panel::board::Board();
+    if (g_board == nullptr || !g_board->init()) {
+        Serial.println("[LCD] ERROR: Waveshare Board init() failed");
+        return false;
+    }
+
+    g_lcd = g_board->getLCD();
+    if (g_lcd == nullptr) {
+        Serial.println("[LCD] ERROR: Board LCD handle is null");
+        return false;
+    }
+
+    auto* lcdBus = g_lcd->getBus();
+    if (lcdBus != nullptr && lcdBus->getBasicAttributes().type == ESP_PANEL_BUS_TYPE_RGB) {
+        static_cast<esp_panel::drivers::BusRGB*>(lcdBus)->configRGB_BounceBufferSize(g_lcd->getFrameWidth() * 10);
+    }
+
+    if (!g_board->begin()) {
+        Serial.println("[LCD] ERROR: Waveshare Board begin() failed");
+        return false;
+    }
+
+    g_ready = true;
+    g_hasRendered = false;
+    Serial.printf("[LCD] Ready: %dx%d RGB565 (PSRAM total=%u B, free=%u B)\n",
+                  g_lcd->getFrameWidth(),
+                  g_lcd->getFrameHeight(),
+                  static_cast<unsigned>(ESP.getPsramSize()),
+                  static_cast<unsigned>(ESP.getFreePsram()));
+    return true;
+}
+
+bool isReady() {
+    return g_ready;
+}
+
+void render(const ViewState& state, bool force) {
+    if (!g_ready || g_lcd == nullptr || g_canvas == nullptr) {
+        return;
+    }
+    if (!force && g_hasRendered && viewEquals(state, g_lastRendered)) {
+        return;
+    }
+    g_lastRendered = state;
+    g_hasRendered = true;
+
+    renderToCanvas(state);
     g_lcd->drawBitmap(0, 0, kWidth, kHeight, reinterpret_cast<const uint8_t*>(g_canvas));
 }
+
+#endif // CLUSTER_HAS_LCD
+
+#if defined(CLUSTER_DISPLAY_HOST_TEST) && CLUSTER_DISPLAY_HOST_TEST
+namespace test_hooks {
+
+int canvasWidth() { return kWidth; }
+int canvasHeight() { return kHeight; }
+void setCanvas(uint16_t* canvas) { g_canvas = canvas; }
+void drawFilledRect(int x, int y, int w, int h, uint16_t color) { fillRect(x, y, w, h, color); }
+void drawTextLine(int x, int y, const char* text, int scale, uint16_t color, int maxWidthPx) {
+    drawText(x, y, text, scale, color, maxWidthPx);
+}
+void drawManeuver(int boxX, int boxY, int boxSize, nav_proto::NavManeuver maneuver, nav_proto::NavStatus status) {
+    drawManeuverIcon(boxX, boxY, boxSize, maneuver, status);
+}
+void renderFrame(const ViewState& state) {
+    if (g_canvas != nullptr) {
+        renderToCanvas(state);
+    }
+}
+
+} // namespace test_hooks
+#endif
 
 } // namespace cluster_display
 

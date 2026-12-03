@@ -1,0 +1,158 @@
+#include "cluster_display.h"
+
+#include <cassert>
+#include <cstdint>
+#include <cstdio>
+#include <vector>
+
+namespace {
+
+constexpr uint16_t kGuardSentinel = 0xA55AU;
+constexpr size_t kGuardPixels = 4096U;
+
+struct GuardedCanvas {
+    int width{cluster_display::test_hooks::canvasWidth()};
+    int height{cluster_display::test_hooks::canvasHeight()};
+    std::vector<uint16_t> backing;
+
+    GuardedCanvas()
+        : backing(kGuardPixels + static_cast<size_t>(width) * static_cast<size_t>(height) + kGuardPixels,
+                  kGuardSentinel) {
+        clear(0x0000U);
+    }
+
+    uint16_t* data() { return backing.data() + kGuardPixels; }
+
+    void clear(uint16_t color) {
+        std::fill(data(), data() + static_cast<size_t>(width) * static_cast<size_t>(height), color);
+    }
+
+    uint16_t pixel(int x, int y) const {
+        return backing[kGuardPixels + static_cast<size_t>(y) * static_cast<size_t>(width) + static_cast<size_t>(x)];
+    }
+
+    void assertGuardsIntact() const {
+        for (size_t i = 0; i < kGuardPixels; ++i) {
+            assert(backing[i] == kGuardSentinel);
+            assert(backing[backing.size() - 1U - i] == kGuardSentinel);
+        }
+    }
+
+    void assertAllPixelsEqual(uint16_t expected) const {
+        const size_t total = static_cast<size_t>(width) * static_cast<size_t>(height);
+        for (size_t i = 0; i < total; ++i) {
+            assert(backing[kGuardPixels + i] == expected);
+        }
+    }
+};
+
+void testFillRectOffscreenDoesNotCorruptMemory() {
+    GuardedCanvas canvas;
+    cluster_display::test_hooks::setCanvas(canvas.data());
+
+    // Previously each of these produced x0 > x1 or y0 > y1 and passed a negative
+    // span to std::fill(), corrupting memory before/after the canvas.
+    cluster_display::test_hooks::drawFilledRect(canvas.width, 10, 50, 20, 0xFFFFU);
+    cluster_display::test_hooks::drawFilledRect(canvas.width + 100, 10, 50, 20, 0xFFFFU);
+    cluster_display::test_hooks::drawFilledRect(10, canvas.height, 50, 20, 0xFFFFU);
+    cluster_display::test_hooks::drawFilledRect(10, canvas.height + 100, 50, 20, 0xFFFFU);
+    cluster_display::test_hooks::drawFilledRect(-100, 10, 50, 20, 0xFFFFU);
+    cluster_display::test_hooks::drawFilledRect(10, -100, 50, 20, 0xFFFFU);
+
+    canvas.assertGuardsIntact();
+    canvas.assertAllPixelsEqual(0x0000U);
+
+    // Partial overlap at right/bottom edge clips cleanly without touching guards.
+    cluster_display::test_hooks::drawFilledRect(canvas.width - 5, canvas.height - 3, 20, 10, 0x1234U);
+    canvas.assertGuardsIntact();
+    assert(canvas.pixel(canvas.width - 1, canvas.height - 1) == 0x1234U);
+    assert(canvas.pixel(canvas.width - 6, canvas.height - 1) == 0x0000U);
+    assert(canvas.pixel(canvas.width - 1, canvas.height - 4) == 0x0000U);
+
+    cluster_display::test_hooks::setCanvas(nullptr);
+}
+
+void testDrawTextClampsAndRejectsOffscreenOrigin() {
+    GuardedCanvas canvas;
+    cluster_display::test_hooks::setCanvas(canvas.data());
+
+    // Offscreen origin returns early without drawing.
+    cluster_display::test_hooks::drawTextLine(canvas.width, 10, "OFFSCREEN", 2, 0xFFFFU, canvas.width);
+    cluster_display::test_hooks::drawTextLine(10, canvas.height, "OFFSCREEN", 2, 0xFFFFU, canvas.width);
+    canvas.assertGuardsIntact();
+    canvas.assertAllPixelsEqual(0x0000U);
+
+    // Default maxWidthPx = kWidth when x > 0 previously allowed characters beyond kWidth.
+    cluster_display::test_hooks::drawTextLine(canvas.width - 12, 10, "ABCDEFGHIJ", 2, 0xF800U, canvas.width);
+    canvas.assertGuardsIntact();
+
+    // Only the first character ('A', 10 px wide at scale 2) fits within kWidth - (kWidth - 12) = 12 px.
+    bool drewFirstChar = false;
+    for (int y = 10; y < 24; ++y) {
+        for (int x = canvas.width - 12; x < canvas.width - 2; ++x) {
+            if (canvas.pixel(x, y) == 0xF800U) {
+                drewFirstChar = true;
+            }
+        }
+        for (int x = canvas.width - 2; x < canvas.width; ++x) {
+            assert(canvas.pixel(x, y) == 0x0000U);
+        }
+    }
+    assert(drewFirstChar);
+
+    cluster_display::test_hooks::setCanvas(nullptr);
+}
+
+void testUturnRightMirrorsUturnLeft() {
+    GuardedCanvas leftCanvas;
+    GuardedCanvas rightCanvas;
+
+    const int boxX = 100;
+    const int boxY = 120;
+    const int boxSize = 128;
+    const int cx = boxX + boxSize / 2;
+
+    cluster_display::test_hooks::setCanvas(leftCanvas.data());
+    cluster_display::test_hooks::drawManeuver(
+        boxX, boxY, boxSize, nav_proto::NavManeuver::UTURN_LEFT, nav_proto::NavStatus::NAVIGATING);
+
+    cluster_display::test_hooks::setCanvas(rightCanvas.data());
+    cluster_display::test_hooks::drawManeuver(
+        boxX, boxY, boxSize, nav_proto::NavManeuver::UTURN_RIGHT, nav_proto::NavStatus::NAVIGATING);
+
+    leftCanvas.assertGuardsIntact();
+    rightCanvas.assertGuardsIntact();
+
+    bool differs = false;
+    for (int y = boxY; y < boxY + boxSize; ++y) {
+        for (int x = boxX; x < boxX + boxSize; ++x) {
+            if (leftCanvas.pixel(x, y) != rightCanvas.pixel(x, y)) {
+                differs = true;
+                break;
+            }
+        }
+        if (differs) {
+            break;
+        }
+    }
+    assert(differs);
+
+    // Every pixel inside the symmetric icon region around cx must match its horizontal reflection.
+    for (int y = boxY + 4; y < boxY + boxSize - 4; ++y) {
+        for (int dx = -(boxSize / 2 - 4); dx <= (boxSize / 2 - 4); ++dx) {
+            assert(rightCanvas.pixel(cx + dx, y) == leftCanvas.pixel(cx - dx, y));
+        }
+    }
+
+    cluster_display::test_hooks::setCanvas(nullptr);
+}
+
+} // namespace
+
+int main() {
+    testFillRectOffscreenDoesNotCorruptMemory();
+    testDrawTextClampsAndRejectsOffscreenOrigin();
+    testUturnRightMirrorsUturnLeft();
+    std::printf("test_cluster_display: all checks passed\n");
+    return 0;
+}

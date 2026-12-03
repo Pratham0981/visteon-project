@@ -18,7 +18,7 @@ Single source of truth for remaining firmware, Android, and documentation work. 
 From the earlier 4-task firmware audit (no source changes applied yet):
 
 - **[HIGH] `src/main.cpp`:** HWCDC USB-CDC blocking (~2 s per `Serial.printf` when host stops reading); permanent `loop()` lockout + unreachable CLI when `!g_bleReady`.
-- **[HIGH] `src/cluster_display.cpp`:** UTF-8 non-ASCII street bytes rendered as blank spaces (`drawChar`), single-framebuffer live `memcpy` scanout tear risk (`drawBitmap`), and `fillRect()` UB if `x1 < x0` when offscreen.
+- **[HIGH] `src/cluster_display.cpp`:** UTF-8 non-ASCII street bytes rendered as blank spaces (`drawChar`), and single-framebuffer live `memcpy` scanout tear risk (`drawBitmap`). (`fillRect()` offscreen UB [`B2`] and `UTURN_RIGHT` icon [`B5`] fixed in Stage 1.)
 - **[HIGH] `src/ble_nav_service.cpp`:** Partial `cleanupInitFailure()` leaves NimBLE active; `onConnect()` does not enforce `kMaxSubscribedPeers = 1`.
 - **[MEDIUM] `src/telemetry_scheduler.cpp`, `src/cluster_display.cpp`, `lib_target/`:** `onAllPeersDisconnected()` clears pending telemetry; `cluster_display` leaks canvas/board on `init()` failure and hardcodes `800×480`; `CH422G` shares legacy `i2c_driver_install` on `SDA=8`/`SCL=9` (coordinate with `ADS1115`).
 - **[LOW] `src/main.cpp` (`POLISH-01` from Gemini review):** `if (nav.status == NavStatus::IDLE && nav.seq == 0)` logs `"Peer disconnected; NavState reset to IDLE"` if a phone sends an `IDLE` frame whose wrapped `seq` lands on `0` (state update is still right).

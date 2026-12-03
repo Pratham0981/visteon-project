@@ -1,6 +1,7 @@
 package com.visteon.cluster.companion
 
 import android.bluetooth.BluetoothAdapter
+import android.bluetooth.BluetoothManager
 import android.content.ActivityNotFoundException
 import android.content.BroadcastReceiver
 import android.content.ComponentName
@@ -34,15 +35,59 @@ import java.text.SimpleDateFormat
 import java.util.Date
 import java.util.Locale
 
-class MainActivity : AppCompatActivity() {
+internal enum class PendingConnectStep {
+    NONE,
+    AWAITING_PERMISSIONS,
+    AWAITING_BLUETOOTH_ENABLE,
+    READY_TO_RESUME,
+    READY_AFTER_BLUETOOTH
+}
 
-    private enum class PendingConnectStep {
-        NONE,
-        AWAITING_PERMISSIONS,
-        AWAITING_BLUETOOTH_ENABLE,
-        READY_TO_RESUME,
-        READY_AFTER_BLUETOOTH
+internal object ConnectBluetoothTransitions {
+    fun onEnableBluetoothResult(
+        currentStep: PendingConnectStep,
+        isResultOk: Boolean,
+        hasBoundService: Boolean,
+        isBluetoothEnabled: Boolean
+    ): Pair<PendingConnectStep, Boolean> {
+        if (currentStep != PendingConnectStep.AWAITING_BLUETOOTH_ENABLE) {
+            return currentStep to false
+        }
+        return when {
+            hasBoundService && isBluetoothEnabled -> PendingConnectStep.READY_TO_RESUME to true
+            isResultOk -> PendingConnectStep.READY_AFTER_BLUETOOTH to false
+            else -> PendingConnectStep.NONE to false
+        }
     }
+
+    fun onBluetoothAdapterStateChanged(
+        currentStep: PendingConnectStep,
+        adapterState: Int,
+        hasBoundService: Boolean,
+        isDisconnected: Boolean,
+        hasBlePermissions: Boolean,
+        isBluetoothEnabled: Boolean
+    ): Pair<PendingConnectStep, Boolean> {
+        if (currentStep != PendingConnectStep.READY_AFTER_BLUETOOTH) {
+            return currentStep to false
+        }
+        return when (adapterState) {
+            BluetoothAdapter.STATE_ON -> {
+                if (!hasBoundService) {
+                    PendingConnectStep.READY_AFTER_BLUETOOTH to false
+                } else if (isDisconnected && hasBlePermissions && isBluetoothEnabled) {
+                    PendingConnectStep.READY_TO_RESUME to true
+                } else {
+                    PendingConnectStep.NONE to false
+                }
+            }
+            BluetoothAdapter.STATE_OFF -> PendingConnectStep.NONE to false
+            else -> currentStep to false
+        }
+    }
+}
+
+class MainActivity : AppCompatActivity() {
 
     private lateinit var binding: ActivityMainBinding
     private val timeFormat = SimpleDateFormat("HH:mm:ss", Locale.US)
@@ -56,6 +101,20 @@ class MainActivity : AppCompatActivity() {
         override fun onReceive(context: Context?, intent: Intent?) {
             if (intent?.action == BluetoothAdapter.ACTION_STATE_CHANGED) {
                 refreshReadinessBanner()
+                val state = intent.getIntExtra(BluetoothAdapter.EXTRA_STATE, BluetoothAdapter.ERROR)
+                val service = bleService
+                val (nextStep, shouldResume) = ConnectBluetoothTransitions.onBluetoothAdapterStateChanged(
+                    currentStep = pendingConnectStep,
+                    adapterState = state,
+                    hasBoundService = service != null,
+                    isDisconnected = service?.bleState?.value?.connectionState == ConnectionState.DISCONNECTED,
+                    hasBlePermissions = BlePermissions.hasBlePermissions(this@MainActivity),
+                    isBluetoothEnabled = service?.isBluetoothEnabled() == true
+                )
+                pendingConnectStep = nextStep
+                if (shouldResume) {
+                    startBleConnectionFlow()
+                }
             }
         }
     }
@@ -84,21 +143,16 @@ class MainActivity : AppCompatActivity() {
     private val enableBluetoothLauncher =
         registerForActivityResult(ActivityResultContracts.StartActivityForResult()) { result ->
             refreshReadinessBanner()
-            if (pendingConnectStep == PendingConnectStep.AWAITING_BLUETOOTH_ENABLE) {
-                val service = bleService
-                if (service != null) {
-                    if (service.isBluetoothEnabled()) {
-                        pendingConnectStep = PendingConnectStep.READY_TO_RESUME
-                        startBleConnectionFlow()
-                    } else {
-                        pendingConnectStep = PendingConnectStep.NONE
-                    }
-                } else if (result.resultCode == RESULT_OK) {
-                    // Activity recreated and service still binding; resume in onServiceConnected.
-                    pendingConnectStep = PendingConnectStep.READY_AFTER_BLUETOOTH
-                } else {
-                    pendingConnectStep = PendingConnectStep.NONE
-                }
+            val service = bleService
+            val (nextStep, shouldResume) = ConnectBluetoothTransitions.onEnableBluetoothResult(
+                currentStep = pendingConnectStep,
+                isResultOk = result.resultCode == RESULT_OK,
+                hasBoundService = service != null,
+                isBluetoothEnabled = service?.isBluetoothEnabled() == true
+            )
+            pendingConnectStep = nextStep
+            if (shouldResume) {
+                startBleConnectionFlow()
             }
         }
 
@@ -161,7 +215,10 @@ class MainActivity : AppCompatActivity() {
                     ) {
                         startBleConnectionFlow()
                     } else {
-                        pendingConnectStep = PendingConnectStep.NONE
+                        val btState = getSystemService(BluetoothManager::class.java)?.adapter?.state
+                        if (btState != BluetoothAdapter.STATE_TURNING_ON) {
+                            pendingConnectStep = PendingConnectStep.NONE
+                        }
                     }
                 }
                 PendingConnectStep.NONE,
@@ -371,7 +428,7 @@ class MainActivity : AppCompatActivity() {
         val intent = Intent(this, ClusterBleService::class.java).apply {
             action = ClusterBleService.ACTION_SCAN_AND_CONNECT
         }
-        ContextCompat.startForegroundService(this, intent)
+        startService(intent)
     }
 
     private fun openLocationSettings() {
