@@ -23,7 +23,7 @@ A digital vehicle dashboard built on an **ESP32-S3** with a **5-inch (`800×480`
 
 ---
 
-## How Everything Connects
+## How Everything Connects to each other
 
 ```mermaid
 flowchart LR

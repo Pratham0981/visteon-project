@@ -206,14 +206,14 @@ void testStreetWrapAndNavStatsRender() {
     vs.nav.eta_min = 999;
     vs.nav.rem_dist_100m = 9999;
     vs.rx_ok = 99999;
-    // Line 1 breaks at space index 18 (>= maxCols/2 == 17), leaving 40 chars on line 2
-    // which exceeds maxCols (34) and truncates to 31 chars + "...".
+    // Right nav card text region is 192 px wide (maxCols == 16 at scale 2).
+    // Space at index 15 (>= maxCols/2 == 8) wraps to line 2; 20 trailing chars truncate to 13 + "...".
     std::snprintf(vs.nav.street, sizeof(vs.nav.street),
-                  "Old Country Avenue 1234567890123456789012345678901234567890");
+                  "North Boulevard 12345678901234567890");
 
     cluster_display::ViewState vsExpected = vs;
     std::snprintf(vsExpected.nav.street, sizeof(vsExpected.nav.street),
-                  "Old Country Avenue 1234567890123456789012345678901...");
+                  "North Boulevard 1234567890123...");
 
     cluster_display::test_hooks::setCanvas(cLong.data());
     cluster_display::test_hooks::renderFrame(vs);
@@ -229,28 +229,26 @@ void testStreetWrapAndNavStatsRender() {
         assert(cLong.data()[i] == cExpected.data()[i]);
     }
 
-    // Verify pixels exist on both wrapped street lines (y=286 and y=312 at scale=2) and navStats (y=392).
+    // Verify pixels exist on both wrapped street lines (y=336, y=358) and ETA line (y=392).
     bool hasLine1 = false;
     bool hasLine2 = false;
-    bool hasStatsRightEdge = false;
-    for (int x = 38; x < 454; ++x) {
-        for (int y = 286; y < 300; ++y) {
+    bool hasEtaText = false;
+    for (int x = 580; x < 772; ++x) {
+        for (int y = 336; y < 350; ++y) {
             if (cLong.pixel(x, y) == 0xFFFFU) hasLine1 = true;
         }
-        for (int y = 312; y < 326; ++y) {
+        for (int y = 358; y < 372; ++y) {
             if (cLong.pixel(x, y) == 0xFFFFU) hasLine2 = true;
         }
-        if (x > 300) {
-            for (int y = 392; y < 406; ++y) {
-                if (cLong.pixel(x, y) != 0x0863U && cLong.pixel(x, y) != 0x0000U) {
-                    hasStatsRightEdge = true;
-                }
+        for (int y = 392; y < 406; ++y) {
+            if (cLong.pixel(x, y) != 0x10A2U && cLong.pixel(x, y) != 0x0000U) {
+                hasEtaText = true;
             }
         }
     }
     assert(hasLine1);
     assert(hasLine2);
-    assert(hasStatsRightEdge);
+    assert(hasEtaText);
 }
 
 } // namespace
