@@ -147,12 +147,59 @@ void testUturnRightMirrorsUturnLeft() {
     cluster_display::test_hooks::setCanvas(nullptr);
 }
 
+void testUtf8TransliterationAndFallbackGlyphs() {
+    GuardedCanvas utf8Canvas;
+    GuardedCanvas asciiCanvas;
+
+    cluster_display::test_hooks::setCanvas(utf8Canvas.data());
+    cluster_display::test_hooks::drawTextLine(
+        20, 20, "Caf\xC3\xA9 \xE2\x80\x93 St. Mary\xE2\x80\x99s", 2, 0xFFFFU, utf8Canvas.width);
+
+    cluster_display::test_hooks::setCanvas(asciiCanvas.data());
+    cluster_display::test_hooks::drawTextLine(
+        20, 20, "Cafe - St. Mary's", 2, 0xFFFFU, asciiCanvas.width);
+
+    utf8Canvas.assertGuardsIntact();
+    asciiCanvas.assertGuardsIntact();
+
+    const size_t total = static_cast<size_t>(utf8Canvas.width) * static_cast<size_t>(utf8Canvas.height);
+    for (size_t i = 0; i < total; ++i) {
+        assert(utf8Canvas.data()[i] == asciiCanvas.data()[i]);
+    }
+
+    // Two 3-byte CJK codepoints must render as two '?' glyphs (not six blank spaces).
+    utf8Canvas.clear(0x0000U);
+    asciiCanvas.clear(0x0000U);
+
+    cluster_display::test_hooks::setCanvas(utf8Canvas.data());
+    cluster_display::test_hooks::drawTextLine(
+        40, 60, "\xE6\x9D\xB1\xE4\xBA\xAC", 2, 0x3E7FU, utf8Canvas.width);
+
+    cluster_display::test_hooks::setCanvas(asciiCanvas.data());
+    cluster_display::test_hooks::drawTextLine(40, 60, "??", 2, 0x3E7FU, asciiCanvas.width);
+
+    for (size_t i = 0; i < total; ++i) {
+        assert(utf8Canvas.data()[i] == asciiCanvas.data()[i]);
+    }
+
+    // Malformed / truncated bytes advance cleanly and render '?' per bad sequence.
+    utf8Canvas.clear(0x0000U);
+    cluster_display::test_hooks::setCanvas(utf8Canvas.data());
+    cluster_display::test_hooks::drawTextLine(40, 60, "\xFF\xC2", 2, 0x3E7FU, utf8Canvas.width);
+    for (size_t i = 0; i < total; ++i) {
+        assert(utf8Canvas.data()[i] == asciiCanvas.data()[i]);
+    }
+
+    cluster_display::test_hooks::setCanvas(nullptr);
+}
+
 } // namespace
 
 int main() {
     testFillRectOffscreenDoesNotCorruptMemory();
     testDrawTextClampsAndRejectsOffscreenOrigin();
     testUturnRightMirrorsUturnLeft();
-    std::printf("test_cluster_display: all checks passed\n");
+    testUtf8TransliterationAndFallbackGlyphs();
+    std::printf("test_cluster_display: all checks passed (4/4).\n");
     return 0;
 }

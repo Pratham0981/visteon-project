@@ -5,32 +5,49 @@
 namespace telemetry_proto {
 namespace {
 
-struct RangeSpec {
-    uint16_t emptyMv;
-    uint16_t fullMv;
-};
-
 constexpr RangeSpec kBatteryRange{kBatteryEmptyMv, kBatteryFullMv};
 constexpr RangeSpec kFuelRange{kFuelEmptyMv, kFuelFullMv};
 
+} // namespace
+
 uint16_t percentToMillivolts(uint8_t pct, RangeSpec range) {
-    const uint32_t span = range.fullMv - range.emptyMv;
-    return static_cast<uint16_t>(range.emptyMv + ((span * pct) + 50U) / 100U);
+    const uint8_t clamped = clampPercent(pct);
+    if (range.fullMv == range.emptyMv) {
+        return range.emptyMv;
+    }
+    if (range.fullMv > range.emptyMv) {
+        const uint32_t span = range.fullMv - range.emptyMv;
+        return static_cast<uint16_t>(range.emptyMv + ((span * clamped) + 50U) / 100U);
+    }
+    const uint32_t span = range.emptyMv - range.fullMv;
+    return static_cast<uint16_t>(range.emptyMv - ((span * clamped) + 50U) / 100U);
 }
 
 uint8_t millivoltsToPercent(uint16_t mv, RangeSpec range) {
-    if (mv <= range.emptyMv) {
+    if (range.fullMv == range.emptyMv) {
         return 0;
     }
-    if (mv >= range.fullMv) {
+    if (range.fullMv > range.emptyMv) {
+        if (mv <= range.emptyMv) {
+            return 0;
+        }
+        if (mv >= range.fullMv) {
+            return 100;
+        }
+        const uint32_t span = range.fullMv - range.emptyMv;
+        const uint32_t delta = mv - range.emptyMv;
+        return static_cast<uint8_t>(((delta * 100U) + (span / 2U)) / span);
+    }
+    if (mv >= range.emptyMv) {
+        return 0;
+    }
+    if (mv <= range.fullMv) {
         return 100;
     }
-    const uint32_t span = range.fullMv - range.emptyMv;
-    const uint32_t delta = mv - range.emptyMv;
+    const uint32_t span = range.emptyMv - range.fullMv;
+    const uint32_t delta = range.emptyMv - mv;
     return static_cast<uint8_t>(((delta * 100U) + (span / 2U)) / span);
 }
-
-} // namespace
 
 uint8_t clampPercent(uint16_t pct) {
     return pct > 100U ? 100U : static_cast<uint8_t>(pct);
@@ -85,6 +102,14 @@ size_t encode(const TelemetryState& state, uint8_t* buf, size_t bufLen) {
 
     const uint8_t battPct = clampPercent(state.batt_pct);
     const uint8_t fuelPct = clampPercent(state.fuel_pct);
+    uint8_t flags = static_cast<uint8_t>(state.flags & kFlagSimulated);
+    if (battPct <= kLowBatteryThresholdPct) {
+        flags |= kFlagLowBattery;
+    }
+    if (fuelPct <= kLowFuelThresholdPct) {
+        flags |= kFlagLowFuel;
+    }
+    flags &= kValidFlagsMask;
 
     buf[0] = static_cast<uint8_t>(state.batt_mv & 0xFFU);
     buf[1] = static_cast<uint8_t>((state.batt_mv >> 8) & 0xFFU);
@@ -92,7 +117,7 @@ size_t encode(const TelemetryState& state, uint8_t* buf, size_t bufLen) {
     buf[3] = static_cast<uint8_t>(state.fuel_mv & 0xFFU);
     buf[4] = static_cast<uint8_t>((state.fuel_mv >> 8) & 0xFFU);
     buf[5] = fuelPct;
-    buf[6] = state.flags;
+    buf[6] = flags;
     buf[7] = 0;
     return kFrameSize;
 }

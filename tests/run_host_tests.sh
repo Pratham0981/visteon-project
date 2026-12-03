@@ -17,3 +17,6 @@ CXXFLAGS=(-std=gnu++17 -Wall -Wextra -Werror -Iinclude)
 
 "$CXX" "${CXXFLAGS[@]}" -DCLUSTER_DISPLAY_HOST_TEST=1 src/nav_protocol.cpp src/cluster_display.cpp tests/test_cluster_display.cpp -o /tmp/test_cluster_display
 /tmp/test_cluster_display
+
+"$CXX" "${CXXFLAGS[@]}" -DADS1115_HOST_TEST=1 src/ads1115.cpp tests/test_ads1115.cpp -o /tmp/test_ads1115
+/tmp/test_ads1115

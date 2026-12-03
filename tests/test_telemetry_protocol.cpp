@@ -43,7 +43,7 @@ void testEncodeNormalizesReservedByteAndClamps() {
     state.batt_pct = 150;
     state.fuel_mv = 4500;
     state.fuel_pct = 120;
-    state.flags = telemetry_proto::kFlagSimulated;
+    state.flags = 0xFF; // Stale low bits + reserved bits 3..7 must be recomputed/masked.
     state.rsv = 0xAA;
 
     uint8_t smallBuf[telemetry_proto::kFrameSize - 1]{};
@@ -58,6 +58,35 @@ void testEncodeNormalizesReservedByteAndClamps() {
     assert(buf[5] == 100);
     assert(buf[6] == telemetry_proto::kFlagSimulated);
     assert(buf[7] == 0x00);
+
+    // Recomputes LOW_BATT / LOW_FUEL even if caller forgot to update state.flags.
+    telemetry_proto::TelemetryState staleFlags{};
+    staleFlags.batt_mv = 11100;
+    staleFlags.batt_pct = 10;
+    staleFlags.fuel_mv = 800;
+    staleFlags.fuel_pct = 12;
+    staleFlags.flags = 0x80; // Only reserved bit set.
+    assert(telemetry_proto::encode(staleFlags, buf, sizeof(buf)) == telemetry_proto::kFrameSize);
+    assert(buf[6] == (telemetry_proto::kFlagLowBattery | telemetry_proto::kFlagLowFuel));
+}
+
+void testInvertedAndDegenerateSensorCurves() {
+    // Inverted resistive fuel sender: empty = 3300 mV, full = 500 mV.
+    constexpr telemetry_proto::RangeSpec inverted{3300, 500};
+    assert(telemetry_proto::percentToMillivolts(0, inverted) == 3300);
+    assert(telemetry_proto::percentToMillivolts(100, inverted) == 500);
+    assert(telemetry_proto::percentToMillivolts(50, inverted) == 1900);
+
+    assert(telemetry_proto::millivoltsToPercent(3500, inverted) == 0);
+    assert(telemetry_proto::millivoltsToPercent(3300, inverted) == 0);
+    assert(telemetry_proto::millivoltsToPercent(1900, inverted) == 50);
+    assert(telemetry_proto::millivoltsToPercent(500, inverted) == 100);
+    assert(telemetry_proto::millivoltsToPercent(300, inverted) == 100);
+
+    // Equal endpoints: safe without division by zero.
+    constexpr telemetry_proto::RangeSpec degenerate{1200, 1200};
+    assert(telemetry_proto::percentToMillivolts(50, degenerate) == 1200);
+    assert(telemetry_proto::millivoltsToPercent(1200, degenerate) == 0);
 }
 
 void testFormatFlagsKnownUnknownAndTightBuffers() {
@@ -104,7 +133,8 @@ int main() {
     testScalingAndSimulatedFlagExplicit();
     testEncodeNormalizesReservedByteAndClamps();
     testFormatFlagsKnownUnknownAndTightBuffers();
+    testInvertedAndDegenerateSensorCurves();
 
-    std::printf("All telemetry_protocol host tests passed (3/3).\n");
+    std::printf("All telemetry_protocol host tests passed (4/4).\n");
     return 0;
 }

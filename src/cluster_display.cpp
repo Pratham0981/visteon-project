@@ -7,21 +7,22 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <new>
 
 #if defined(CLUSTER_HAS_LCD) && CLUSTER_HAS_LCD
 #include <Arduino.h>
 #include <esp_display_panel.hpp>
-#include <esp_heap_caps.h>
+#include <freertos/FreeRTOS.h>
+#include <freertos/semphr.h>
 #endif
 
 namespace cluster_display {
 namespace {
 
-constexpr int kWidth = 800;
-constexpr int kHeight = 480;
-#if defined(CLUSTER_HAS_LCD) && CLUSTER_HAS_LCD
-constexpr size_t kCanvasBytes = static_cast<size_t>(kWidth) * static_cast<size_t>(kHeight) * sizeof(uint16_t);
-#endif
+constexpr int kDefaultWidth = 800;
+constexpr int kDefaultHeight = 480;
+int g_width = kDefaultWidth;
+int g_height = kDefaultHeight;
 
 // Automotive dark RGB565 palette.
 constexpr uint16_t kBgColor = 0x0883;      // #0A1018
@@ -138,9 +139,36 @@ constexpr uint8_t kFont5x7[][5] = {
 #if defined(CLUSTER_HAS_LCD) && CLUSTER_HAS_LCD
 esp_panel::board::Board* g_board = nullptr;
 esp_panel::drivers::LCD* g_lcd = nullptr;
+uint16_t* g_fb[2]{nullptr, nullptr};
+uint8_t g_backFbIndex = 1;
+DRAM_ATTR SemaphoreHandle_t g_vsyncSem = nullptr;
 bool g_ready = false;
 ViewState g_lastRendered{};
 bool g_hasRendered = false;
+
+bool IRAM_ATTR onRefreshFinishCallback(void* userData) {
+    auto* semPtr = static_cast<SemaphoreHandle_t*>(userData);
+    BaseType_t highTaskWoken = pdFALSE;
+    if (semPtr != nullptr && *semPtr != nullptr) {
+        xSemaphoreGiveFromISR(*semPtr, &highTaskWoken);
+    }
+    return highTaskWoken == pdTRUE;
+}
+
+void cleanupInit() {
+    delete g_board;
+    g_board = nullptr;
+    g_lcd = nullptr;
+    g_fb[0] = nullptr;
+    g_fb[1] = nullptr;
+    g_backFbIndex = 1;
+    if (g_vsyncSem != nullptr) {
+        vSemaphoreDelete(g_vsyncSem);
+        g_vsyncSem = nullptr;
+    }
+    g_ready = false;
+    g_hasRendered = false;
+}
 #endif
 uint16_t* g_canvas = nullptr;
 
@@ -150,13 +178,13 @@ void fillRect(int x, int y, int w, int h, uint16_t color) {
     }
     const int x0 = std::max(0, x);
     const int y0 = std::max(0, y);
-    const int x1 = std::min(kWidth, x + w);
-    const int y1 = std::min(kHeight, y + h);
+    const int x1 = std::min(g_width, x + w);
+    const int y1 = std::min(g_height, y + h);
     if (x0 >= x1 || y0 >= y1) {
         return;
     }
     for (int row = y0; row < y1; ++row) {
-        uint16_t* dst = g_canvas + row * kWidth + x0;
+        uint16_t* dst = g_canvas + row * g_width + x0;
         std::fill(dst, dst + (x1 - x0), color);
     }
 }
@@ -195,7 +223,9 @@ void drawLineThick(int x0, int y0, int x1, int y1, int radius, uint16_t color) {
 
 void drawChar(int x, int y, char c, int scale, uint16_t color) {
     const unsigned char uc = static_cast<unsigned char>(c);
-    const uint8_t idx = (uc >= 0x20U && uc <= 0x7EU) ? static_cast<uint8_t>(uc - 0x20U) : 0U;
+    const uint8_t idx = (uc >= 0x20U && uc <= 0x7EU)
+                            ? static_cast<uint8_t>(uc - 0x20U)
+                            : static_cast<uint8_t>('?' - 0x20U);
     const uint8_t* glyph = kFont5x7[idx];
     for (int col = 0; col < 5; ++col) {
         const uint8_t bits = glyph[col];
@@ -207,21 +237,111 @@ void drawChar(int x, int y, char c, int scale, uint16_t color) {
     }
 }
 
-void drawText(int x, int y, const char* text, int scale, uint16_t color, int maxWidthPx = kWidth) {
-    if (text == nullptr || scale <= 0 || x >= kWidth || y >= kHeight) {
+uint32_t nextUtf8Codepoint(const char*& p) {
+    const unsigned char b0 = static_cast<unsigned char>(*p++);
+    if (b0 < 0x80U) {
+        return b0;
+    }
+    if ((b0 & 0xE0U) == 0xC0U && b0 >= 0xC2U) {
+        const unsigned char b1 = static_cast<unsigned char>(p[0]);
+        if ((b1 & 0xC0U) == 0x80U) {
+            ++p;
+            return (static_cast<uint32_t>(b0 & 0x1FU) << 6) |
+                   static_cast<uint32_t>(b1 & 0x3FU);
+        }
+        return 0xFFFDULL;
+    }
+    if ((b0 & 0xF0U) == 0xE0U) {
+        const unsigned char b1 = static_cast<unsigned char>(p[0]);
+        if ((b1 & 0xC0U) == 0x80U) {
+            const unsigned char b2 = static_cast<unsigned char>(p[1]);
+            if ((b2 & 0xC0U) == 0x80U) {
+                const uint32_t cp = (static_cast<uint32_t>(b0 & 0x0FU) << 12) |
+                                    (static_cast<uint32_t>(b1 & 0x3FU) << 6) |
+                                    static_cast<uint32_t>(b2 & 0x3FU);
+                if (cp >= 0x0800U && (cp < 0xD800U || cp > 0xDFFFU)) {
+                    p += 2;
+                    return cp;
+                }
+            }
+        }
+        return 0xFFFDULL;
+    }
+    if ((b0 & 0xF8U) == 0xF0U && b0 <= 0xF4U) {
+        const unsigned char b1 = static_cast<unsigned char>(p[0]);
+        if ((b1 & 0xC0U) == 0x80U) {
+            const unsigned char b2 = static_cast<unsigned char>(p[1]);
+            if ((b2 & 0xC0U) == 0x80U) {
+                const unsigned char b3 = static_cast<unsigned char>(p[2]);
+                if ((b3 & 0xC0U) == 0x80U) {
+                    const uint32_t cp = (static_cast<uint32_t>(b0 & 0x07U) << 18) |
+                                        (static_cast<uint32_t>(b1 & 0x3FU) << 12) |
+                                        (static_cast<uint32_t>(b2 & 0x3FU) << 6) |
+                                        static_cast<uint32_t>(b3 & 0x3FU);
+                    if (cp >= 0x10000U && cp <= 0x10FFFFU) {
+                        p += 3;
+                        return cp;
+                    }
+                }
+            }
+        }
+        return 0xFFFDULL;
+    }
+    return 0xFFFDULL;
+}
+
+char mapCodepointToAscii(uint32_t cp) {
+    if (cp >= 0x20U && cp <= 0x7EU) {
+        return static_cast<char>(cp);
+    }
+    if (cp == 0x00A0U) {
+        return ' ';
+    }
+    if (cp >= 0x00C0U && cp <= 0x00C5U) return 'A';
+    if (cp == 0x00C7U) return 'C';
+    if (cp >= 0x00C8U && cp <= 0x00CBU) return 'E';
+    if (cp >= 0x00CCU && cp <= 0x00CFU) return 'I';
+    if (cp == 0x00D1U) return 'N';
+    if ((cp >= 0x00D2U && cp <= 0x00D6U) || cp == 0x00D8U) return 'O';
+    if (cp >= 0x00D9U && cp <= 0x00DCU) return 'U';
+    if (cp == 0x00DDU) return 'Y';
+    if (cp == 0x00DFU) return 's';
+    if (cp >= 0x00E0U && cp <= 0x00E5U) return 'a';
+    if (cp == 0x00E7U) return 'c';
+    if (cp >= 0x00E8U && cp <= 0x00EBU) return 'e';
+    if (cp >= 0x00ECU && cp <= 0x00EFU) return 'i';
+    if (cp == 0x00F1U) return 'n';
+    if ((cp >= 0x00F2U && cp <= 0x00F6U) || cp == 0x00F8U) return 'o';
+    if (cp >= 0x00F9U && cp <= 0x00FCU) return 'u';
+    if (cp == 0x00FDU || cp == 0x00FFU) return 'y';
+    if (cp >= 0x2010U && cp <= 0x2015U) return '-';
+    if (cp >= 0x2018U && cp <= 0x201AU) return '\'';
+    if (cp >= 0x201CU && cp <= 0x201EU) return '"';
+    if (cp == 0x2022U) return '*';
+    if (cp == 0x2026U) return '.';
+    return '?';
+}
+
+void drawText(int x, int y, const char* text, int scale, uint16_t color, int maxWidthPx = -1) {
+    if (text == nullptr || scale <= 0 || x >= g_width || y >= g_height) {
         return;
     }
-    maxWidthPx = std::min(maxWidthPx, kWidth - x);
+    if (maxWidthPx < 0) {
+        maxWidthPx = g_width;
+    }
+    maxWidthPx = std::min(maxWidthPx, g_width - x);
     if (maxWidthPx <= 0) {
         return;
     }
     const int step = 6 * scale;
     int cx = x;
-    for (const char* p = text; *p != '\0'; ++p) {
+    const char* p = text;
+    while (*p != '\0') {
         if ((cx + 5 * scale - x) > maxWidthPx) {
             break;
         }
-        drawChar(cx, y, *p, scale, color);
+        const uint32_t cp = nextUtf8Codepoint(p);
+        drawChar(cx, y, mapCodepointToAscii(cp), scale, color);
         cx += step;
     }
 }
@@ -349,11 +469,11 @@ void formatDistance(uint32_t meters, char* out, size_t outLen) {
 }
 
 void renderToCanvas(const ViewState& state) {
-    fillRect(0, 0, kWidth, kHeight, kBgColor);
+    fillRect(0, 0, g_width, g_height, kBgColor);
 
     // Header bar.
-    fillRect(0, 0, kWidth, 66, kHeaderColor);
-    fillRect(0, 64, kWidth, 2, kBorderColor);
+    fillRect(0, 0, g_width, 66, kHeaderColor);
+    fillRect(0, 64, g_width, 2, kBorderColor);
     drawText(20, 20, "DIGITAL CLUSTER", 3, kTextPrimary);
 
     const char* bleLabel = "BLE ERROR";
@@ -498,39 +618,70 @@ bool init() {
         return true;
     }
 
-    g_canvas = static_cast<uint16_t*>(heap_caps_malloc(kCanvasBytes, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT));
-    if (g_canvas == nullptr) {
-        Serial.println("[LCD] ERROR: Failed to allocate 768 KB RGB565 PSRAM canvas");
-        return false;
-    }
-
-    g_board = new esp_panel::board::Board();
+    g_board = new (std::nothrow) esp_panel::board::Board();
     if (g_board == nullptr || !g_board->init()) {
         Serial.println("[LCD] ERROR: Waveshare Board init() failed");
+        cleanupInit();
         return false;
     }
 
     g_lcd = g_board->getLCD();
     if (g_lcd == nullptr) {
         Serial.println("[LCD] ERROR: Board LCD handle is null");
+        cleanupInit();
+        return false;
+    }
+
+    const int panelW = g_lcd->getFrameWidth();
+    const int panelH = g_lcd->getFrameHeight();
+    if (panelW <= 0 || panelH <= 0) {
+        Serial.println("[LCD] ERROR: Invalid LCD dimensions");
+        cleanupInit();
+        return false;
+    }
+    g_width = panelW;
+    g_height = panelH;
+
+    if (!g_lcd->configFrameBufferNumber(2)) {
+        Serial.println("[LCD] ERROR: Failed to configure 2 RGB framebuffers");
+        cleanupInit();
         return false;
     }
 
     auto* lcdBus = g_lcd->getBus();
     if (lcdBus != nullptr && lcdBus->getBasicAttributes().type == ESP_PANEL_BUS_TYPE_RGB) {
-        static_cast<esp_panel::drivers::BusRGB*>(lcdBus)->configRGB_BounceBufferSize(g_lcd->getFrameWidth() * 10);
+        static_cast<esp_panel::drivers::BusRGB*>(lcdBus)->configRGB_BounceBufferSize(g_width * 10);
+    }
+
+    g_vsyncSem = xSemaphoreCreateBinary();
+    if (g_vsyncSem == nullptr ||
+        !g_lcd->attachRefreshFinishCallback(&onRefreshFinishCallback, &g_vsyncSem)) {
+        Serial.println("[LCD] ERROR: Failed to attach VSYNC refresh callback");
+        cleanupInit();
+        return false;
     }
 
     if (!g_board->begin()) {
         Serial.println("[LCD] ERROR: Waveshare Board begin() failed");
+        cleanupInit();
         return false;
     }
 
+    g_fb[0] = static_cast<uint16_t*>(g_lcd->getFrameBufferByIndex(0));
+    g_fb[1] = static_cast<uint16_t*>(g_lcd->getFrameBufferByIndex(1));
+    if (g_fb[0] == nullptr || g_fb[1] == nullptr) {
+        Serial.println("[LCD] ERROR: Failed to acquire double hardware framebuffers");
+        cleanupInit();
+        return false;
+    }
+
+    g_backFbIndex = 1;
+    g_canvas = g_fb[g_backFbIndex];
     g_ready = true;
     g_hasRendered = false;
-    Serial.printf("[LCD] Ready: %dx%d RGB565 (PSRAM total=%u B, free=%u B)\n",
-                  g_lcd->getFrameWidth(),
-                  g_lcd->getFrameHeight(),
+    Serial.printf("[LCD] Ready: %dx%d RGB565 double-FB (PSRAM total=%u B, free=%u B)\n",
+                  g_width,
+                  g_height,
                   static_cast<unsigned>(ESP.getPsramSize()),
                   static_cast<unsigned>(ESP.getFreePsram()));
     return true;
@@ -541,7 +692,7 @@ bool isReady() {
 }
 
 void render(const ViewState& state, bool force) {
-    if (!g_ready || g_lcd == nullptr || g_canvas == nullptr) {
+    if (!g_ready || g_lcd == nullptr || g_fb[0] == nullptr || g_fb[1] == nullptr) {
         return;
     }
     if (!force && g_hasRendered && viewEquals(state, g_lastRendered)) {
@@ -550,8 +701,19 @@ void render(const ViewState& state, bool force) {
     g_lastRendered = state;
     g_hasRendered = true;
 
+    g_canvas = g_fb[g_backFbIndex];
     renderToCanvas(state);
-    g_lcd->drawBitmap(0, 0, kWidth, kHeight, reinterpret_cast<const uint8_t*>(g_canvas));
+
+    if (g_vsyncSem != nullptr) {
+        xSemaphoreTake(g_vsyncSem, 0);
+    }
+    if (g_lcd->switchFrameBufferTo(g_fb[g_backFbIndex])) {
+        if (g_vsyncSem != nullptr) {
+            xSemaphoreTake(g_vsyncSem, pdMS_TO_TICKS(50));
+        }
+        g_backFbIndex ^= 1U;
+    }
+    g_canvas = g_fb[g_backFbIndex];
 }
 
 #endif // CLUSTER_HAS_LCD
@@ -559,8 +721,8 @@ void render(const ViewState& state, bool force) {
 #if defined(CLUSTER_DISPLAY_HOST_TEST) && CLUSTER_DISPLAY_HOST_TEST
 namespace test_hooks {
 
-int canvasWidth() { return kWidth; }
-int canvasHeight() { return kHeight; }
+int canvasWidth() { return g_width; }
+int canvasHeight() { return g_height; }
 void setCanvas(uint16_t* canvas) { g_canvas = canvas; }
 void drawFilledRect(int x, int y, int w, int h, uint16_t color) { fillRect(x, y, w, h, color); }
 void drawTextLine(int x, int y, const char* text, int scale, uint16_t color, int maxWidthPx) {

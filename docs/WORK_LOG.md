@@ -16,7 +16,8 @@ Active work log for the Digital Instrument Cluster BLE subsystem. Detailed logs 
 | **Step 4D — Full Codebase Audit Fixes** | 2026-12-01 | `c4875ac` | Closed all 25 Gemini audit findings across firmware, Android, and bridge (`56/56` Android, `14/14` C++) |
 | **Step 5A — Waveshare 5" RGB LCD** | 2026-12-01 | `9c0db0f` | `800×480` RGB565 dashboard (`target_esp32s3_lcd5`), vendored libs in `lib_target/`, live OsmAnd~ OTA verified |
 | **Android `BleLink` Seam Refactor** | 2026-12-02 | `4f0eea1`, `b3692e6`, `9342038`, `7bf3dfd`, `d7709fc` | Isolated Android BLE behind `BleLink`/`AndroidBleAdapter.kt` (`71/71` Android tests, `0` lint errors) |
-| **Audit Fixes — Stage 1 (Crash & Safety)** | 2026-12-03 | `C1`, `B2`, `B5`, `D4` | Safe service startup, BT `STATE_TURNING_ON` resume, `fillRect`/`drawText` bounds guard, mirrored `UTURN_RIGHT` (`78/78` Android, `17/17` C++) |
+| **Audit Fixes — Stage 1 (Crash & Safety)** | 2026-12-03 | `ee06fe3` | Safe service startup, BT `STATE_TURNING_ON` resume, `fillRect`/`drawText` bounds guard, mirrored `UTURN_RIGHT` (`78/78` Android, `17/17` C++) |
+| **Audit Fixes — Stage 2 (Firmware, NimBLE, LCD & Shared `I2C0`)** | 2026-12-03 | `B1`, `A1`–`A9`, `B3`–`B4`, `B6` | Shared legacy `I2C0` + `ADS1115` driver, NimBLE lifecycle/peer limit/notify guards, `loop()`/HWCDC unblock, independent 1 Hz timers + inverted curve math, double-FB VSYNC + UTF-8 (`24/24` C++, both `pio` envs OK) |
 
 ---
 
@@ -95,3 +96,21 @@ The 14 existing host tests passed. They exercise protocol and scheduler logic. D
 - **PlatformIO Builds:** `target_esp32s3_lcd5` `SUCCESS` (`668,373 B` image, `RAM 10.7%`, `Flash 10.0%`); `bench_esp32s3` `SUCCESS` (`583,293 B` image, `RAM 10.3%`, `Flash 17.2%`).
 - **Android Gradle (`lintDebug testDebugUnitTest assembleDebug`):** `BUILD SUCCESSFUL`; `78/78` JVM tests passed across `11` suites (`0` skipped, `0` failed); `lintDebug` `0` errors (`56` existing warnings); `assembleDebug` succeeded.
 - **Not run (requires user confirmation):** Hardware flash (`pio run -t upload`) and phone install (`adb install -r`).
+
+---
+
+## Audit Fixes — Stage 2: ESP32-S3 Core Firmware, NimBLE, LCD & Shared `I2C0` (2026-12-03)
+
+### Changes Applied (`B1`, `A1`–`A9`, `B3`, `B4`, `B6`)
+- **`B1` (`include/i2c_bus.h`, `src/i2c_bus.cpp`, `include/ads1115.h`, `src/ads1115.cpp`, `include/esp_panel_board_custom_conf.h`, `src/main.cpp`):** Added shared legacy `driver/i2c.h` `I2C_NUM_0` bus (`SDA=8`, `SCL=9`, `400 kHz`) initialized once before `cluster_display::init()`, set `ESP_PANEL_BOARD_EXPANDER_SKIP_INIT_HOST (1)` for `CH422G`, and implemented a non-blocking single-shot `7Semi ADS1115` (`0x48`) driver (`Sampler` with mV deadband) wired into `main.cpp` on `CLUSTER_HAS_LCD` (plus `adc` serial CLI toggle; falls back cleanly to `SIM` if `ADS1115` is not attached).
+- **`A1`–`A3`, `A9` (`src/ble_nav_service.cpp`):** Retries failed `NimBLEDevice::startAdvertising()` on disconnect from `tickTelemetry()` via `g_advRestartPending`; tracks `nimbleStarted` in `init()` and calls `NimBLEDevice::deinit(true)` before `vQueueDelete` in `cleanupInitFailure(bool)` while resetting counters/subscriptions at `init()` start; enforces `kMaxSubscribedPeers = 1` in `onConnect()`; guards `notify()` against Core 0/1 disconnect/reconnect races with `g_connGeneration`.
+- **`A4` (`src/main.cpp`):** Added `Serial.setTxTimeoutMs(0)`, guarded non-critical heartbeat/flush/ADC logs with `if (Serial && Serial.availableForWrite() >= 64)`, and removed the `!g_bleReady` early return in `loop()` so serial CLI, `ADS1115` polling, and LCD updates keep running if BLE init fails.
+- **`A5`–`A8` (`include/telemetry_scheduler.h`, `src/telemetry_scheduler.cpp`, `include/telemetry_protocol.h`, `src/telemetry_protocol.cpp`, `src/ble_nav_service.cpp`):** Preserved pending telemetry deltas across `onAllPeersDisconnected()`, added `onPeerSubscribed()` + `g_initialSyncPendingMask` for initial snapshot delivery on subscribe, split `lastTelAttemptMs_`/`hasTelAttempted_` and `lastBattAttemptMs_`/`hasBattAttempted_` (clearing expired cooldowns to prevent 49.7-day wraparound aliasing), excluded null callbacks from `deferred`, normalized/masked flags in `TelemetryScheduler::normalize()` and `telemetry_proto::encode()`, and updated `percentToMillivolts()`/`millivoltsToPercent()` for `emptyMv > fullMv` and `emptyMv == fullMv`.
+- **`B3`, `B4`, `B6` (`src/cluster_display.cpp`):** Added 1–4 byte UTF-8 decoding with Latin-1/punctuation transliteration and single `'?'` fallback glyphs; switched to `configFrameBufferNumber(2)` + `getFrameBufferByIndex()` + `switchFrameBufferTo()` synced to an `IRAM_ATTR` VSYNC callback semaphore (`g_vsyncSem`, removing the redundant `768 KB` `g_canvas` `heap_caps_malloc`); added `new (std::nothrow)` + centralized `cleanupInit()` and bound display dimensions to `g_lcd->getFrameWidth()`/`getFrameHeight()`.
+
+### Verification
+- **Host C++ (`./tests/run_host_tests.sh`):** Passed (`telemetry_scheduler` `11/11`, `telemetry_protocol` `4/4`, `nav_protocol` `3/3`, `test_cluster_display` `4/4`, `ads1115` `2/2`).
+- **PlatformIO Builds:**
+  - `bench_esp32s3`: `SUCCESS` (`592,689 B` image, `RAM 10.3%`, `Flash 17.4%`).
+  - `target_esp32s3_lcd5`: `SUCCESS` (`676,293 B` image, `RAM 10.7%`, `Flash 10.1%`).
+- **Not run (requires user confirmation):** Hardware flash (`pio run -t upload`) and live `ADS1115`/`LCD`/`BLE` device check.

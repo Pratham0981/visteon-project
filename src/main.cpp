@@ -10,6 +10,10 @@
 #include "cluster_display.h"
 #include "nav_protocol.h"
 #include "telemetry_protocol.h"
+#if defined(CLUSTER_HAS_LCD) && CLUSTER_HAS_LCD
+#include "ads1115.h"
+#include "i2c_bus.h"
+#endif
 
 namespace {
 
@@ -22,6 +26,9 @@ size_t g_cmdLen = 0;
 bool g_cmdOverflow = false;
 bool g_bleReady = false;
 char g_bleMacStr[24]{};
+#if defined(CLUSTER_HAS_LCD) && CLUSTER_HAS_LCD
+bool g_adcActive = false;
+#endif
 
 void syncDisplay(bool force = false) {
     if (!cluster_display::isReady()) {
@@ -34,7 +41,7 @@ void syncDisplay(bool force = false) {
     std::snprintf(view.device_name, sizeof(view.device_name), "%s", ble_cfg::kDeviceName);
     std::snprintf(view.mac_addr, sizeof(view.mac_addr), "%s", g_bleMacStr);
     view.nav = g_latestNav;
-    view.tel = g_bleReady ? ble_nav::currentTelemetry() : telemetry_proto::TelemetryState{};
+    view.tel = ble_nav::currentTelemetry();
     view.rx_ok = g_bleReady ? ble_nav::rxValidCount() : 0U;
     view.tx_ntf = g_bleReady ? ble_nav::txNotifyCount() : 0U;
     cluster_display::render(view, force);
@@ -166,6 +173,9 @@ void printHelp() {
     Serial.println("  bmv <0..65535>         - Set battery mV directly");
     Serial.println("  fmv <0..65535>         - Set fuel mV directly");
     Serial.println("  preset <full|ok|low|crit> - Apply quick test preset");
+#if defined(CLUSTER_HAS_LCD) && CLUSTER_HAS_LCD
+    Serial.println("  adc                    - Switch back to live ADS1115 ADC reads (if present)");
+#endif
     Serial.println("  status                 - Print full BLE/Nav/Telemetry snapshot");
     Serial.println("  help                   - Show this command list");
 }
@@ -259,6 +269,9 @@ void handleSerialCommand(char* line) {
             Serial.println("[CMD] Usage: batt <0..100>");
             return;
         }
+#if defined(CLUSTER_HAS_LCD) && CLUSTER_HAS_LCD
+        g_adcActive = false;
+#endif
         telemetry_proto::setBatteryPercent(next, static_cast<uint16_t>(pct), true);
         applyTelemetryUpdate(next);
         return;
@@ -270,6 +283,9 @@ void handleSerialCommand(char* line) {
             Serial.println("[CMD] Usage: fuel <0..100>");
             return;
         }
+#if defined(CLUSTER_HAS_LCD) && CLUSTER_HAS_LCD
+        g_adcActive = false;
+#endif
         telemetry_proto::setFuelPercent(next, static_cast<uint16_t>(pct), true);
         applyTelemetryUpdate(next);
         return;
@@ -282,6 +298,9 @@ void handleSerialCommand(char* line) {
             Serial.println("[CMD] Usage: set <batt_pct 0..100> <fuel_pct 0..100>");
             return;
         }
+#if defined(CLUSTER_HAS_LCD) && CLUSTER_HAS_LCD
+        g_adcActive = false;
+#endif
         telemetry_proto::setBatteryPercent(next, static_cast<uint16_t>(battPct), true);
         telemetry_proto::setFuelPercent(next, static_cast<uint16_t>(fuelPct), true);
         applyTelemetryUpdate(next);
@@ -294,6 +313,9 @@ void handleSerialCommand(char* line) {
             Serial.println("[CMD] Usage: bmv <0..65535>");
             return;
         }
+#if defined(CLUSTER_HAS_LCD) && CLUSTER_HAS_LCD
+        g_adcActive = false;
+#endif
         telemetry_proto::setBatteryMillivolts(next, static_cast<uint16_t>(mv), true);
         applyTelemetryUpdate(next);
         return;
@@ -305,6 +327,9 @@ void handleSerialCommand(char* line) {
             Serial.println("[CMD] Usage: fmv <0..65535>");
             return;
         }
+#if defined(CLUSTER_HAS_LCD) && CLUSTER_HAS_LCD
+        g_adcActive = false;
+#endif
         telemetry_proto::setFuelMillivolts(next, static_cast<uint16_t>(mv), true);
         applyTelemetryUpdate(next);
         return;
@@ -322,9 +347,28 @@ void handleSerialCommand(char* line) {
             Serial.println("[CMD] Unknown preset. Use: full, ok, low, crit");
             return;
         }
+#if defined(CLUSTER_HAS_LCD) && CLUSTER_HAS_LCD
+        g_adcActive = false;
+#endif
         applyTelemetryUpdate(next);
         return;
     }
+
+#if defined(CLUSTER_HAS_LCD) && CLUSTER_HAS_LCD
+    if (std::strcmp(cmd, "adc") == 0) {
+        if (arg1 != nullptr) {
+            Serial.println("[CMD] Usage: adc");
+            return;
+        }
+        if (!ads1115::isPresent()) {
+            Serial.println("[ADC] ADS1115 not detected on I2C0 (0x48); staying in SIM mode.");
+            return;
+        }
+        g_adcActive = true;
+        Serial.println("[ADC] Live ADS1115 sampling enabled.");
+        return;
+    }
+#endif
 
     Serial.printf("[CMD] Unknown command '%s'. Type 'help' for options.\n", cmd);
 }
@@ -373,6 +417,7 @@ void pollSerialCommands() {
 
 void setup() {
     Serial.begin(115200);
+    Serial.setTxTimeoutMs(0);
     // Brief wait so USB-CDC hosts catch early boot logs without blocking standalone operation.
     const uint32_t startMs = millis();
     while (!Serial && (millis() - startMs) < 1500) {
@@ -388,6 +433,17 @@ void setup() {
 #endif
     Serial.println("========================================");
 
+#if defined(CLUSTER_HAS_LCD) && CLUSTER_HAS_LCD
+    if (!i2c_bus::init()) {
+        Serial.println("[I2C] WARNING: Failed to initialize shared I2C0 bus.");
+    } else if (ads1115::init()) {
+        g_adcActive = true;
+        Serial.println("[ADC] Detected 7Semi ADS1115 at 0x48 on I2C0.");
+    } else {
+        Serial.println("[ADC] ADS1115 not detected at 0x48; using SIM telemetry.");
+    }
+#endif
+
     if (!cluster_display::init()) {
         Serial.println("[LCD] WARNING: Display initialization failed; continuing BLE-only.");
     }
@@ -399,28 +455,26 @@ void setup() {
     g_bleReady = ble_nav::init(initialTel);
     if (!g_bleReady) {
         Serial.println("[BLE] ERROR: Failed to initialize BLE Navigation & Telemetry service!");
-        syncDisplay(true);
-        return;
+    } else {
+        std::snprintf(g_bleMacStr, sizeof(g_bleMacStr), "%s", NimBLEDevice::getAddress().toString().c_str());
+
+        Serial.printf("[BLE] Service UUID : %s\n", ble_cfg::kClusterServiceUuid);
+        Serial.printf("[BLE] Nav Frame    : %s (%u..%uB, R/W/WNR)\n",
+                      ble_cfg::kNavFrameCharUuid,
+                      static_cast<unsigned>(nav_proto::kHeaderSize),
+                      static_cast<unsigned>(nav_proto::kMaxFrameSize));
+        Serial.printf("[BLE] Telemetry    : %s (%uB, R/N)\n",
+                      ble_cfg::kTelemetryCharUuid,
+                      static_cast<unsigned>(telemetry_proto::kFrameSize));
+        Serial.printf("[BLE] Battery Svc  : 0x%04X / 0x%04X (1B, R/N)\n",
+                      ble_cfg::kBatteryServiceUuid16,
+                      ble_cfg::kBatteryLevelCharUuid16);
+        Serial.printf("[BLE] Advertising started as '%s'\n", ble_cfg::kDeviceName);
+        Serial.printf("[BLE] Address: %s | Preferred MTU: %u\n",
+                      g_bleMacStr,
+                      ble_cfg::kPreferredMtu);
+        logTelemetry("Initial", ble_nav::currentTelemetry());
     }
-
-    std::snprintf(g_bleMacStr, sizeof(g_bleMacStr), "%s", NimBLEDevice::getAddress().toString().c_str());
-
-    Serial.printf("[BLE] Service UUID : %s\n", ble_cfg::kClusterServiceUuid);
-    Serial.printf("[BLE] Nav Frame    : %s (%u..%uB, R/W/WNR)\n",
-                  ble_cfg::kNavFrameCharUuid,
-                  static_cast<unsigned>(nav_proto::kHeaderSize),
-                  static_cast<unsigned>(nav_proto::kMaxFrameSize));
-    Serial.printf("[BLE] Telemetry    : %s (%uB, R/N)\n",
-                  ble_cfg::kTelemetryCharUuid,
-                  static_cast<unsigned>(telemetry_proto::kFrameSize));
-    Serial.printf("[BLE] Battery Svc  : 0x%04X / 0x%04X (1B, R/N)\n",
-                  ble_cfg::kBatteryServiceUuid16,
-                  ble_cfg::kBatteryLevelCharUuid16);
-    Serial.printf("[BLE] Advertising started as '%s'\n", ble_cfg::kDeviceName);
-    Serial.printf("[BLE] Address: %s | Preferred MTU: %u\n",
-                  g_bleMacStr,
-                  ble_cfg::kPreferredMtu);
-    logTelemetry("Initial", ble_nav::currentTelemetry());
     Serial.println("[CMD] Ready. Type 'help' for serial telemetry triggers (e.g. 'batt 45', 'fuel 12', 'preset low').");
 
     syncDisplay(true);
@@ -428,52 +482,71 @@ void setup() {
 }
 
 void loop() {
-    if (!g_bleReady) {
-        delay(250);
-        return;
-    }
-
-    ble_nav::LinkEvent linkEvt{};
-    while (ble_nav::pollLinkEvent(linkEvt)) {
-        logLinkEvent(linkEvt);
-    }
-
-    ble_nav::SubscribeEvent subEvt{};
-    while (ble_nav::pollSubscribeEvent(subEvt)) {
-        logSubscribeEvent(subEvt);
-    }
-
-    nav_proto::NavState nav{};
-    if (ble_nav::pollNavUpdate(nav)) {
-        const bool wasActive = (g_latestNav.status != nav_proto::NavStatus::IDLE);
-        g_latestNav = nav;
-        if (nav.status == nav_proto::NavStatus::IDLE && nav.seq == 0) {
-            if (wasActive) {
-                Serial.println("[NAV] Peer disconnected; NavState reset to IDLE");
-            }
-        } else {
-            logNavFrame(g_latestNav);
+    if (g_bleReady) {
+        ble_nav::LinkEvent linkEvt{};
+        while (ble_nav::pollLinkEvent(linkEvt)) {
+            logLinkEvent(linkEvt);
         }
-    }
 
-    ble_nav::NavErrorEvent errEvt{};
-    if (ble_nav::pollNavError(errEvt)) {
-        Serial.printf("[NAV] ERROR: rejected write (len=%u, reason=%s)\n",
-                      errEvt.len,
-                      nav_proto::errorName(errEvt.error));
+        ble_nav::SubscribeEvent subEvt{};
+        while (ble_nav::pollSubscribeEvent(subEvt)) {
+            logSubscribeEvent(subEvt);
+        }
+
+        nav_proto::NavState nav{};
+        if (ble_nav::pollNavUpdate(nav)) {
+            const bool wasActive = (g_latestNav.status != nav_proto::NavStatus::IDLE);
+            g_latestNav = nav;
+            if (nav.status == nav_proto::NavStatus::IDLE && nav.seq == 0) {
+                if (wasActive) {
+                    Serial.println("[NAV] Peer disconnected; NavState reset to IDLE");
+                }
+            } else {
+                logNavFrame(g_latestNav);
+            }
+        }
+
+        ble_nav::NavErrorEvent errEvt{};
+        if (ble_nav::pollNavError(errEvt)) {
+            Serial.printf("[NAV] ERROR: rejected write (len=%u, reason=%s)\n",
+                          errEvt.len,
+                          nav_proto::errorName(errEvt.error));
+        }
     }
 
     pollSerialCommands();
 
     const uint32_t now = millis();
-    const ble_nav::TelemetryNotifyStatus flushStatus = ble_nav::tickTelemetry(now);
-    if (flushStatus.notified_telemetry || flushStatus.notified_battery) {
-        logTelemetry("Flushed", ble_nav::currentTelemetry(), &flushStatus);
+
+#if defined(CLUSTER_HAS_LCD) && CLUSTER_HAS_LCD
+    if (g_adcActive) {
+        uint16_t battMv = 0;
+        uint16_t fuelMv = 0;
+        if (ads1115::poll(now, battMv, fuelMv)) {
+            telemetry_proto::TelemetryState next = ble_nav::currentTelemetry();
+            telemetry_proto::setBatteryMillivolts(next, battMv, false);
+            telemetry_proto::setFuelMillivolts(next, fuelMv, false);
+            const ble_nav::TelemetryNotifyStatus adcStatus = ble_nav::updateTelemetry(next, now);
+            if (Serial && Serial.availableForWrite() >= 64) {
+                logTelemetry("ADC", ble_nav::currentTelemetry(), &adcStatus);
+            }
+        }
+    }
+#endif
+
+    if (g_bleReady) {
+        const ble_nav::TelemetryNotifyStatus flushStatus = ble_nav::tickTelemetry(now);
+        if ((flushStatus.notified_telemetry || flushStatus.notified_battery) &&
+            Serial && Serial.availableForWrite() >= 64) {
+            logTelemetry("Flushed", ble_nav::currentTelemetry(), &flushStatus);
+        }
     }
 
     if (now - g_lastHeartbeatMs >= ble_cfg::kHeartbeatIntervalMs) {
         g_lastHeartbeatMs = now;
-        printStatusSnapshot();
+        if (Serial && Serial.availableForWrite() >= 64) {
+            printStatusSnapshot();
+        }
     }
 
     syncDisplay();

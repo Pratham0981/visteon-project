@@ -10,6 +10,12 @@ constexpr size_t kFrameSize = 8;
 constexpr uint8_t kFlagLowBattery = 1U << 0;
 constexpr uint8_t kFlagLowFuel    = 1U << 1;
 constexpr uint8_t kFlagSimulated  = 1U << 2;
+constexpr uint8_t kValidFlagsMask = kFlagLowBattery | kFlagLowFuel | kFlagSimulated;
+
+struct RangeSpec {
+    uint16_t emptyMv;
+    uint16_t fullMv;
+};
 
 constexpr uint8_t kLowBatteryThresholdPct = 20;
 constexpr uint8_t kLowFuelThresholdPct    = 15;
@@ -48,6 +54,8 @@ struct TelemetryState {
 };
 
 uint8_t clampPercent(uint16_t pct);
+uint16_t percentToMillivolts(uint8_t pct, RangeSpec range);
+uint8_t millivoltsToPercent(uint16_t mv, RangeSpec range);
 
 void setBatteryPercent(TelemetryState& state, uint16_t pct, bool simulated);
 void setFuelPercent(TelemetryState& state, uint16_t pct, bool simulated);

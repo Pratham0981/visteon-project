@@ -42,6 +42,7 @@ public:
     void reset(const telemetry_proto::TelemetryState& initialTelemetry =
                    telemetry_proto::TelemetryState{});
     void onAllPeersDisconnected();
+    void onPeerSubscribed(bool telemetry, bool battery);
 
     ValueChange setTelemetry(const telemetry_proto::TelemetryState& next);
 
@@ -57,11 +58,19 @@ public:
     }
     uint8_t lastAcceptedBatteryPct() const { return lastAcceptedBattPct_; }
 
-    bool hasAttempted() const { return hasAttempted_; }
-    uint32_t lastAttemptMs() const { return lastAttemptMs_; }
+    bool hasAttempted() const { return hasTelAttempted_ || hasBattAttempted_; }
+    bool hasTelAttempted() const { return hasTelAttempted_; }
+    bool hasBattAttempted() const { return hasBattAttempted_; }
+    uint32_t lastAttemptMs() const { return lastTelAttemptMs_; }
+    uint32_t lastTelAttemptMs() const { return lastTelAttemptMs_; }
+    uint32_t lastBattAttemptMs() const { return lastBattAttemptMs_; }
 
-    bool hasPendingTelemetry() const { return current_ != lastAcceptedTel_; }
-    bool hasPendingBattery() const { return current_.batt_pct != lastAcceptedBattPct_; }
+    bool hasPendingTelemetry() const {
+        return (current_ != lastAcceptedTel_) || forceTelPending_;
+    }
+    bool hasPendingBattery() const {
+        return (current_.batt_pct != lastAcceptedBattPct_) || forceBattPending_;
+    }
     bool hasPending() const { return hasPendingTelemetry() || hasPendingBattery(); }
     bool hasDeliverablePending(uint8_t telemetrySubCount, uint8_t batterySubCount) const;
 
@@ -74,8 +83,12 @@ private:
     telemetry_proto::TelemetryState current_{};
     telemetry_proto::TelemetryState lastAcceptedTel_{};
     uint8_t lastAcceptedBattPct_{0};
-    uint32_t lastAttemptMs_{0};
-    bool hasAttempted_{false};
+    uint32_t lastTelAttemptMs_{0};
+    uint32_t lastBattAttemptMs_{0};
+    bool hasTelAttempted_{false};
+    bool hasBattAttempted_{false};
+    bool forceTelPending_{false};
+    bool forceBattPending_{false};
 };
 
 } // namespace telemetry_sched

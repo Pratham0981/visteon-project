@@ -6,22 +6,17 @@ Single source of truth for remaining firmware, Android, and documentation work. 
 
 ## 1. Next Hardware Milestone (Target Board)
 
-- **`7Semi ADS1115` I2C ADC Integration (`FR-2` on `target_esp32s3_lcd5`):**
-  - Wire `ADS1115` (`0x48`) on shared `I2C0` (`SDA=8`, `SCL=9`), coordinate bus initialization with `CH422G` (`0x20`) in `lib_target/`, implement non-blocking battery/fuel voltage reads with mV deadband (`simulated = false`), and test live telemetry presets / LCD updates.
+- **`7Semi ADS1115` I2C ADC Hardware Bring-Up (`FR-2` on `target_esp32s3_lcd5`):**
+  - Software driver + shared legacy `I2C0` (`SDA=8`, `SCL=9`) + `CH422G` (`SKIP_INIT_HOST=1`) + non-blocking mV deadband implemented in Stage 2 (`i2c_bus`, `ads1115`, `main.cpp`). Remaining: physically wire `ADS1115` (`0x48`) with voltage dividers and verify live `ADC` (`simulated = false`) readings on target hardware.
 - **Remaining Cluster Features & §5 Deliverables ([requirements.md](requirements.md)):**
   - Team creative extras (§4), project name & team member metadata, and final §5 consolidated report + project photo after full target integration.
 
 ---
 
-## 2. Open Firmware Audit Findings (Awaiting Go-Ahead)
+## 2. Open Firmware Audit Findings
 
-From the earlier 4-task firmware audit (no source changes applied yet):
-
-- **[HIGH] `src/main.cpp`:** HWCDC USB-CDC blocking (~2 s per `Serial.printf` when host stops reading); permanent `loop()` lockout + unreachable CLI when `!g_bleReady`.
-- **[HIGH] `src/cluster_display.cpp`:** UTF-8 non-ASCII street bytes rendered as blank spaces (`drawChar`), and single-framebuffer live `memcpy` scanout tear risk (`drawBitmap`). (`fillRect()` offscreen UB [`B2`] and `UTURN_RIGHT` icon [`B5`] fixed in Stage 1.)
-- **[HIGH] `src/ble_nav_service.cpp`:** Partial `cleanupInitFailure()` leaves NimBLE active; `onConnect()` does not enforce `kMaxSubscribedPeers = 1`.
-- **[MEDIUM] `src/telemetry_scheduler.cpp`, `src/cluster_display.cpp`, `lib_target/`:** `onAllPeersDisconnected()` clears pending telemetry; `cluster_display` leaks canvas/board on `init()` failure and hardcodes `800×480`; `CH422G` shares legacy `i2c_driver_install` on `SDA=8`/`SCL=9` (coordinate with `ADS1115`).
-- **[LOW] `src/main.cpp` (`POLISH-01` from Gemini review):** `if (nav.status == NavStatus::IDLE && nav.seq == 0)` logs `"Peer disconnected; NavState reset to IDLE"` if a phone sends an `IDLE` frame whose wrapped `seq` lands on `0` (state update is still right).
+- **Stage 2 resolved (`B1`, `A1`–`A9`, `B3`, `B4`, `B6`):** Fixed HWCDC `setTxTimeoutMs(0)` + `!g_bleReady` loop lockout, `cleanupInitFailure()` NimBLE deinit, `kMaxSubscribedPeers = 1` enforcement, advertising restart retry, Core 0/1 notify generation guard, independent 1 Hz telemetry/battery timers + initial sync + inverted curve math, UTF-8 text decoding, double-FB VSYNC swap, and `init()` cleanup/dimension binding.
+- **[LOW] `src/main.cpp` (`POLISH-01` from Gemini review, Stage 4):** `if (nav.status == NavStatus::IDLE && nav.seq == 0)` logs `"Peer disconnected; NavState reset to IDLE"` if a phone sends an `IDLE` frame whose wrapped `seq` lands on `0` (state update is still right).
 
 ---
 

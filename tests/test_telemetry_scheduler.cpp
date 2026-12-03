@@ -273,13 +273,24 @@ void testNoSubscriberAndDisconnectHandling() {
     assert(sink.battCalls == 1);
     assert(sched.hasPending());
 
-    // Peer disconnects -> clears pending and syncs baseline to current.
+    // Peer disconnects -> clears rate-limit state ONLY; preserves pending deltas for next peer.
     const auto disconn = sched.dispatch(200, 0, 0, 0, sink.callbacks());
     assert(!disconn.notified_telemetry);
     assert(!disconn.notified_battery);
     assert(!disconn.deferred);
-    assert(!sched.hasPending());
+    assert(sched.hasPending());
     assert(!sched.hasAttempted());
+    assert(sched.lastAcceptedTelemetry() == initial);
+    assert(sched.lastAcceptedBatteryPct() == 85);
+
+    // Reconnecting/subscribing peer receives the pending telemetry immediately.
+    sink.nextTelResult = true;
+    sink.nextBattResult = true;
+    const auto reconn = sched.dispatch(250, 1, 1, 1, sink.callbacks());
+    assert(reconn.notified_telemetry);
+    assert(reconn.notified_battery);
+    assert(!reconn.deferred);
+    assert(!sched.hasPending());
     assert(sched.lastAcceptedTelemetry() == next);
     assert(sched.lastAcceptedBatteryPct() == 40);
 }
@@ -385,6 +396,92 @@ void testDisconnectWithoutPendingClearsRateLimit() {
     assert(sink.telCalls == 2);
 }
 
+void testIndependentTimersAllowUrgentLowBattDuringTelCooldown() {
+    telemetry_sched::TelemetryScheduler sched;
+    sched.reset(makeState(85, 72));
+
+    FakeBleSink sink;
+    // Fuel change at t=100 consumes telemetry 1 Hz window, NOT battery window.
+    sched.setTelemetry(makeState(85, 65));
+    const auto d1 = sched.dispatch(100, 1, 1, 1, sink.callbacks());
+    assert(d1.notified_telemetry);
+    assert(!d1.notified_battery);
+    assert(sched.hasTelAttempted());
+    assert(!sched.hasBattAttempted());
+
+    // Urgent LOW_BATT at t=250 must notify battery immediately even while tel is rate-limited.
+    sched.setTelemetry(makeState(15, 65));
+    const auto d2 = sched.dispatch(250, 1, 1, 1, sink.callbacks());
+    assert(!d2.notified_telemetry);
+    assert(d2.notified_battery);
+    assert(d2.deferred); // Telemetry still deferred until t=1100.
+    assert(sink.telCalls == 1);
+    assert(sink.battCalls == 1);
+    assert(sink.battSent.back() == 15);
+
+    const auto d3 = sched.dispatch(1100, 1, 1, 1, sink.callbacks());
+    assert(d3.notified_telemetry);
+    assert(!d3.notified_battery);
+    assert(!d3.deferred);
+    assert(sink.telCalls == 2);
+}
+
+void testInitialSyncOnSubscribeAndNullCallbacks() {
+    telemetry_sched::TelemetryScheduler sched;
+    sched.reset(makeState(85, 72));
+    assert(!sched.hasPending());
+
+    // Null callbacks must never spin deferred = true.
+    sched.onPeerSubscribed(true, true);
+    assert(sched.hasPending());
+    const telemetry_sched::NotifyCallbacks nullCbs{};
+    const auto dNull = sched.dispatch(100, 1, 1, 1, nullCbs);
+    assert(!dNull.notified_telemetry);
+    assert(!dNull.notified_battery);
+    assert(!dNull.deferred);
+
+    // Real callbacks deliver current snapshot on next tick.
+    FakeBleSink sink;
+    const auto dSync = sched.dispatch(120, 1, 1, 1, sink.callbacks());
+    assert(dSync.notified_telemetry);
+    assert(dSync.notified_battery);
+    assert(!dSync.deferred);
+    assert(!sched.hasPending());
+    assert(sink.telCalls == 1);
+    assert(sink.battCalls == 1);
+}
+
+void testWraparoundClearedAfterCooldownAndFlagNormalization() {
+    telemetry_sched::TelemetryScheduler sched;
+    sched.reset(makeState(85, 72));
+
+    FakeBleSink sink;
+    sched.setTelemetry(makeState(80, 72));
+    assert(sched.dispatch(100, 1, 1, 1, sink.callbacks()).notified_telemetry);
+    assert(sched.hasTelAttempted());
+    assert(sched.hasBattAttempted());
+
+    // After minNotifyIntervalMs_ elapses, idle dispatch clears has*Attempted_ so a
+    // 49.7-day wraparound back near t=200 cannot alias < minNotifyIntervalMs_.
+    assert(!sched.dispatch(1100, 1, 1, 1, sink.callbacks()).deferred);
+    assert(!sched.hasTelAttempted());
+    assert(!sched.hasBattAttempted());
+
+    // Verify normalize() recomputes flags and strips reserved bits 3..7.
+    telemetry_proto::TelemetryState raw{};
+    raw.batt_mv = 11200;
+    raw.batt_pct = 15;
+    raw.fuel_mv = 3000;
+    raw.fuel_pct = 60;
+    raw.flags = 0xF8; // Reserved bits only -> LOW_BATT must be computed and 0xF8 stripped.
+    sched.setTelemetry(raw);
+    assert(sched.current().flags == telemetry_proto::kFlagLowBattery);
+
+    const auto dWrap = sched.dispatch(200, 1, 1, 1, sink.callbacks());
+    assert(dWrap.notified_telemetry);
+    assert(dWrap.notified_battery);
+}
+
 } // namespace
 
 int main() {
@@ -396,7 +493,10 @@ int main() {
     testCoalescingAndRevertWhilePending();
     testMillisWrapAround();
     testDisconnectWithoutPendingClearsRateLimit();
+    testIndependentTimersAllowUrgentLowBattDuringTelCooldown();
+    testInitialSyncOnSubscribeAndNullCallbacks();
+    testWraparoundClearedAfterCooldownAndFlagNormalization();
 
-    std::printf("All telemetry_scheduler host tests passed (8/8).\n");
+    std::printf("All telemetry_scheduler host tests passed (11/11).\n");
     return 0;
 }
