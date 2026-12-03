@@ -146,14 +146,33 @@ class OsmAndTurnMapperTest {
         assertEquals(NavStatus.ARRIVED, arrived.status)
         assertEquals(NavManeuver.ARRIVE, arrived.maneuver)
 
-        val arrivedAtZero = OsmAndTurnMapper.toNavFrame(
+        val arrivedAtZeroAfterPositive = OsmAndTurnMapper.toNavFrame(
             OsmAndNavSample(routeActive = false),
             seq = 6,
             wasNavigating = true,
-            prevApproachDistanceM = 0
+            prevApproachDistanceM = 0,
+            sawPositiveDistance = true
         )
-        assertEquals(NavStatus.ARRIVED, arrivedAtZero.status)
-        assertEquals(NavManeuver.ARRIVE, arrivedAtZero.maneuver)
+        assertEquals(NavStatus.ARRIVED, arrivedAtZeroAfterPositive.status)
+        assertEquals(NavManeuver.ARRIVE, arrivedAtZeroAfterPositive.maneuver)
+
+        // Unknown distance (null) or 0 without prior positive distance must NOT emit ARRIVED.
+        val unknownDistance = OsmAndTurnMapper.toNavFrame(
+            OsmAndNavSample(routeActive = false),
+            seq = 6,
+            wasNavigating = true,
+            prevApproachDistanceM = null
+        )
+        assertEquals(NavStatus.IDLE, unknownDistance.status)
+
+        val zeroWithoutPositive = OsmAndTurnMapper.toNavFrame(
+            OsmAndNavSample(routeActive = false),
+            seq = 6,
+            wasNavigating = true,
+            prevApproachDistanceM = 0,
+            sawPositiveDistance = false
+        )
+        assertEquals(NavStatus.IDLE, zeroWithoutPositive.status)
 
         val arrivedAtWindowEdge = OsmAndTurnMapper.toNavFrame(
             OsmAndNavSample(routeActive = false),
@@ -332,5 +351,29 @@ class OsmAndTurnMapperTest {
         assertEquals(NavManeuver.ARRIVE, atZeroMeters.maneuver)
         assertEquals(0L, atZeroMeters.distToTurnM)
         assertEquals("Destination", atZeroMeters.street)
+
+        // Missing turn info with leftDistanceM > ARRIVAL_WINDOW_M falls back to STRAIGHT (not ARRIVE).
+        val highwayNoTurn = OsmAndTurnMapper.toNavFrame(
+            OsmAndNavSample(
+                routeActive = true,
+                directionDistanceM = -1,
+                directionTurnType = -1,
+                nextTurnTypeCode = null,
+                currentTurnName = "NH-44",
+                leftTimeSec = 300,
+                leftDistanceM = 5_000
+            ),
+            seq = 18
+        )
+        assertEquals(NavStatus.NAVIGATING, highwayNoTurn.status)
+        assertEquals(NavManeuver.STRAIGHT, highwayNoTurn.maneuver)
+        assertEquals(5_000L, highwayNoTurn.distToTurnM)
+        assertEquals("NH-44", highwayNoTurn.street)
+    }
+
+    @Test
+    fun `approachDistanceM returns null when all distance fields are unknown`() {
+        assertEquals(null, OsmAndTurnMapper.approachDistanceM(OsmAndNavSample(routeActive = true)))
+        assertEquals(0, OsmAndTurnMapper.approachDistanceM(OsmAndNavSample(routeActive = true, directionDistanceM = 0)))
     }
 }

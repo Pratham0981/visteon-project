@@ -174,6 +174,36 @@ class ClusterBleServiceTest {
     }
 
     @Test
+    fun `onNavWriteFailed marks current frame for retry while ignoring stale sequences`() {
+        val sentFrames = mutableListOf<NavFrame>()
+        val publisher = NavStatePublisher { frame -> sentFrames += frame; true }
+        publisher.selectSource(NavSourceMode.OSMAND)
+
+        val sample = OsmAndNavSample(
+            routeActive = true,
+            directionDistanceM = 120,
+            directionTurnType = 2,
+            nextTurnTypeCode = "TL",
+            nextTurnName = "MG Road",
+            leftTimeSec = 60,
+            leftDistanceM = 400
+        )
+        val snap1 = publisher.onOsmAndSample(sample)
+        assertEquals(1, sentFrames.size)
+
+        // Stale seq failure is ignored.
+        publisher.onNavWriteFailed(snap1.frame.copy(seq = 99))
+        assertEquals(1, sentFrames.size)
+        assertEquals(null, publisher.onOsmAndSample(sample.copy()).let { if (sentFrames.size == 1) null else sentFrames.last() })
+
+        // Current seq failure marks pendingUnsentFrame = true -> retried on next identical poll.
+        publisher.onNavWriteFailed(snap1.frame)
+        publisher.onOsmAndSample(sample.copy())
+        assertEquals(2, sentFrames.size)
+        assertEquals(1, sentFrames.last().seq)
+    }
+
+    @Test
     fun `scan command skips foreground promotion when preconditions fail and stops safely`() {
         var promotedCalls = 0
         var scanCalls = 0

@@ -131,9 +131,39 @@ class OsmAndAidlClientExtractTest {
         )
         assertFalse(partialDirectionOnly.routeActive)
 
-        assertTrue(
+        assertFalse(
             OsmAndAidlClient.extractNavSample(
                 turnLookup = emptyMap<String, Any?>()::get,
+                leftTimeSec = 0,
+                leftDistanceM = 0
+            ).routeActive
+        )
+        assertFalse(
+            OsmAndAidlClient.extractNavSample(
+                turnLookup = mapOf<String, Any?>("next_turn_type" to "  ", "next_turn_distance" to -1)::get,
+                leftTimeSec = 0,
+                leftDistanceM = 0
+            ).routeActive
+        )
+        assertFalse(
+            OsmAndAidlClient.extractNavSample(
+                turnLookup = null,
+                leftTimeSec = 0,
+                leftDistanceM = 0,
+                directionDistanceM = 0,
+                directionTurnType = 0
+            ).routeActive
+        )
+        assertTrue(
+            OsmAndAidlClient.extractNavSample(
+                turnLookup = mapOf<String, Any?>("next_turn_type" to "TL")::get,
+                leftTimeSec = 0,
+                leftDistanceM = 0
+            ).routeActive
+        )
+        assertTrue(
+            OsmAndAidlClient.extractNavSample(
+                turnLookup = mapOf<String, Any?>("next_turn_distance" to 0)::get,
                 leftTimeSec = 0,
                 leftDistanceM = 0
             ).routeActive
@@ -231,8 +261,8 @@ class OsmAndAidlClientExtractTest {
     }
 
     @Test
-    fun `stale directionInfo expires on idle grace window and TTL so route end and nextTurnDistanceM work`() {
-        // Active turnInfo keeps recent directionInfo valid until DIRECTION_STALE_TTL_MS.
+    fun `stale directionInfo persists while leftDistanceM is positive and expires when idle`() {
+        // Positive leftDistanceM keeps directionInfo valid even past DIRECTION_STALE_TTL_MS.
         assertFalse(
             OsmAndAidlClient.isDirectionInfoStale(
                 hasTurnInfo = true,
@@ -241,11 +271,21 @@ class OsmAndAidlClientExtractTest {
                 ageMs = OsmAndAidlClient.DIRECTION_STALE_TTL_MS - 1L
             )
         )
-        assertTrue(
+        assertFalse(
             OsmAndAidlClient.isDirectionInfoStale(
                 hasTurnInfo = true,
                 leftDistanceM = 500,
                 leftTimeSec = 60,
+                ageMs = OsmAndAidlClient.DIRECTION_STALE_TTL_MS + 10_000L
+            )
+        )
+
+        // When leftDistanceM <= 0 but turn/time remain, expires at DIRECTION_STALE_TTL_MS.
+        assertTrue(
+            OsmAndAidlClient.isDirectionInfoStale(
+                hasTurnInfo = true,
+                leftDistanceM = 0,
+                leftTimeSec = 10,
                 ageMs = OsmAndAidlClient.DIRECTION_STALE_TTL_MS
             )
         )

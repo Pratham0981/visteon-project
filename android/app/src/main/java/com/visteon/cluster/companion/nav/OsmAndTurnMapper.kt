@@ -72,22 +72,27 @@ object OsmAndTurnMapper {
         return fallback to 0
     }
 
-    fun approachDistanceM(sample: OsmAndNavSample): Int = when {
+    fun approachDistanceM(sample: OsmAndNavSample): Int? = when {
         sample.leftDistanceM > 0 -> sample.leftDistanceM
         sample.directionDistanceM >= 0 -> sample.directionDistanceM
-        sample.nextTurnDistanceM != null && sample.nextTurnDistanceM > 0 -> sample.nextTurnDistanceM
-        else -> 0
+        sample.nextTurnDistanceM != null && sample.nextTurnDistanceM >= 0 -> sample.nextTurnDistanceM
+        else -> null
     }
 
     fun toNavFrame(
         sample: OsmAndNavSample,
         seq: Int,
         wasNavigating: Boolean = false,
-        prevApproachDistanceM: Int = 0
+        prevApproachDistanceM: Int? = null,
+        sawPositiveDistance: Boolean = false
     ): NavFrame {
         val maskedSeq = seq and 0xFF
         if (!sample.routeActive) {
-            return if (wasNavigating && prevApproachDistanceM in 0..ARRIVAL_WINDOW_M) {
+            val arrivedFromWindow = prevApproachDistanceM != null && (
+                prevApproachDistanceM in 1..ARRIVAL_WINDOW_M ||
+                    (prevApproachDistanceM == 0 && sawPositiveDistance)
+                )
+            return if (wasNavigating && arrivedFromWindow) {
                 NavFrame(
                     seq = maskedSeq,
                     status = NavStatus.ARRIVED,
@@ -128,15 +133,36 @@ object OsmAndTurnMapper {
             )
         }
 
-        if (sample.nextTurnTypeCode.isNullOrBlank() && sample.directionTurnType < 0) {
+        if (sample.nextTurnTypeCode.isNullOrBlank() && sample.directionTurnType <= 0) {
+            if (sample.leftDistanceM in 0..ARRIVAL_WINDOW_M) {
+                return NavFrame(
+                    seq = maskedSeq,
+                    status = NavStatus.NAVIGATING,
+                    maneuver = NavManeuver.ARRIVE,
+                    distToTurnM = maxOf(0, sample.directionDistanceM, sample.leftDistanceM).toLong(),
+                    etaMin = etaMin,
+                    remDist100m = remDist100m,
+                    street = pickStreet(sample.currentTurnName, fallback = "Destination")
+                )
+            }
+            val fallbackManeuver = if (sample.leftDistanceM > ARRIVAL_WINDOW_M) {
+                NavManeuver.STRAIGHT
+            } else {
+                NavManeuver.NONE
+            }
+            val distToTurnM = when {
+                sample.directionDistanceM >= 0 -> sample.directionDistanceM.toLong()
+                sample.nextTurnDistanceM != null && sample.nextTurnDistanceM >= 0 -> sample.nextTurnDistanceM.toLong()
+                else -> sample.leftDistanceM.coerceAtLeast(0).toLong()
+            }
             return NavFrame(
                 seq = maskedSeq,
                 status = NavStatus.NAVIGATING,
-                maneuver = NavManeuver.ARRIVE,
-                distToTurnM = maxOf(0, sample.directionDistanceM, sample.leftDistanceM).toLong(),
+                maneuver = fallbackManeuver,
+                distToTurnM = distToTurnM,
                 etaMin = etaMin,
                 remDist100m = remDist100m,
-                street = pickStreet(sample.currentTurnName, fallback = "Destination")
+                street = pickStreet(sample.nextTurnName, sample.currentTurnName, fallback = "")
             )
         }
 

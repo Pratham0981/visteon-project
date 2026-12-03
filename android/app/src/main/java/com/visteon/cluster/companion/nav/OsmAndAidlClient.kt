@@ -22,6 +22,8 @@ import net.osmand.aidlapi.navigation.ADirectionInfo
 import net.osmand.aidlapi.navigation.ANavigationUpdateParams
 import net.osmand.aidlapi.navigation.OnVoiceNavigationParams
 import net.osmand.aidlapi.search.SearchResult
+import java.util.concurrent.CountDownLatch
+import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicInteger
 
 /**
@@ -256,8 +258,11 @@ class OsmAndAidlClient(
         }
 
         val token = sessionToken.incrementAndGet()
-        safeUnbind()
+        val oldProxy = aidl
         aidl = null
+        ipcHandler.removeCallbacks(pollRunnable)
+        unregisterCallbackBeforeUnbind(oldProxy)
+        safeUnbind()
         boundPackage = pkg
         emitState(OsmAndLinkStatus.BINDING, pkg, "Connecting to $pkg...", expectedToken = token)
 
@@ -276,6 +281,10 @@ class OsmAndAidlClient(
             mainHandler.removeCallbacks(bindTimeoutRunnable)
             mainHandler.postDelayed(bindTimeoutRunnable, BIND_PENDING_TIMEOUT_MS)
         } else {
+            try {
+                context.unbindService(conn)
+            } catch (_: IllegalArgumentException) {
+            }
             activeServiceConnection = null
             isBound = false
             isBindingPending = false
@@ -316,17 +325,7 @@ class OsmAndAidlClient(
         ipcHandler.removeCallbacks(pollRunnable)
 
         if (unbindSynchronously) {
-            if (proxy != null) {
-                ipcHandler.post {
-                    val cbId = navCallbackId
-                    navCallbackId = -1L
-                    lastDirectionInfo = null
-                    lastDirectionAtMs = 0L
-                    if (cbId >= 0L) {
-                        unregisterCallbackQuietly(proxy, cbId)
-                    }
-                }
-            }
+            unregisterCallbackBeforeUnbind(proxy)
             safeUnbind()
             return token
         }
@@ -571,6 +570,43 @@ class OsmAndAidlClient(
         }
     }
 
+    private fun unregisterCallbackBeforeUnbind(proxy: IOsmAndAidlInterface?) {
+        if (Looper.myLooper() == ipcThread.looper) {
+            val cbId = navCallbackId
+            navCallbackId = -1L
+            lastDirectionInfo = null
+            lastDirectionAtMs = 0L
+            if (proxy != null && cbId >= 0L) {
+                unregisterCallbackQuietly(proxy, cbId)
+            }
+            return
+        }
+        if (!ipcThread.isAlive) {
+            return
+        }
+        val latch = CountDownLatch(1)
+        val posted = ipcHandler.post {
+            try {
+                val cbId = navCallbackId
+                navCallbackId = -1L
+                lastDirectionInfo = null
+                lastDirectionAtMs = 0L
+                if (proxy != null && cbId >= 0L) {
+                    unregisterCallbackQuietly(proxy, cbId)
+                }
+            } finally {
+                latch.countDown()
+            }
+        }
+        if (posted) {
+            try {
+                latch.await(UNREGISTER_WAIT_MS, TimeUnit.MILLISECONDS)
+            } catch (_: InterruptedException) {
+                Thread.currentThread().interrupt()
+            }
+        }
+    }
+
     private fun unregisterCallbackQuietly(proxy: IOsmAndAidlInterface, cbId: Long) {
         try {
             val unsubParams = ANavigationUpdateParams().apply {
@@ -621,8 +657,14 @@ class OsmAndAidlClient(
         }
     }
 
+    @Suppress("DEPRECATION")
     private fun hasTurnInfo(appInfo: AppInfoParams): Boolean = try {
-        appInfo.turnInfo != null
+        val bundle = appInfo.turnInfo?.apply {
+            classLoader = AppInfoParams::class.java.classLoader
+        } ?: return false
+        val nextType = bundle.get(KEY_NEXT_TURN_TYPE) as? String
+        val nextDist = bundle.get(KEY_NEXT_TURN_DISTANCE) as? Int
+        hasMeaningfulTurnBundle(nextType, nextDist)
     } catch (_: RuntimeException) {
         false
     }
@@ -659,11 +701,15 @@ class OsmAndAidlClient(
         const val ACTION_REQUEST_PERMISSIONS = "net.osmand.aidl.REQUEST_PERMISSIONS"
         const val EXTRA_PERMISSION_GROUPS = "groups"
         private const val POLL_INTERVAL_MS = 1_000L
+        private const val UNREGISTER_WAIT_MS = 200L
         internal const val BIND_PENDING_TIMEOUT_MS = 5_000L
         internal const val DIRECTION_IDLE_GRACE_MS = 1_500L
         internal const val DIRECTION_STALE_TTL_MS = 4_000L
 
         private fun monotonicMs(): Long = System.nanoTime() / 1_000_000L
+
+        internal fun hasMeaningfulTurnBundle(nextType: String?, nextDist: Int?): Boolean =
+            !nextType.isNullOrBlank() || (nextDist != null && nextDist >= 0)
 
         internal fun isDirectionInfoStale(
             hasTurnInfo: Boolean,
@@ -671,11 +717,11 @@ class OsmAndAidlClient(
             leftTimeSec: Int,
             ageMs: Long
         ): Boolean {
-            if (ageMs >= DIRECTION_STALE_TTL_MS) {
+            val appInfoIdle = !hasTurnInfo && leftDistanceM <= 0 && leftTimeSec <= 0
+            if (appInfoIdle && ageMs >= DIRECTION_IDLE_GRACE_MS) {
                 return true
             }
-            val appInfoIdle = !hasTurnInfo && leftDistanceM <= 0 && leftTimeSec <= 0
-            return appInfoIdle && ageMs >= DIRECTION_IDLE_GRACE_MS
+            return leftDistanceM <= 0 && ageMs >= DIRECTION_STALE_TTL_MS
         }
 
         internal fun shouldSkipExistingProxy(
@@ -728,10 +774,10 @@ class OsmAndAidlClient(
             val nextName = turnLookup?.invoke(KEY_NEXT_TURN_NAME) as? String
             val currentName = turnLookup?.invoke(KEY_CURRENT_TURN_NAME) as? String
 
-            val routeActive = (turnLookup != null) ||
+            val routeActive = hasMeaningfulTurnBundle(nextType, nextDist) ||
                 (leftDistanceM > 0) ||
                 (leftTimeSec > 0) ||
-                (directionDistanceM >= 0 && directionTurnType >= 0)
+                (directionDistanceM >= 0 && directionTurnType > 0)
 
             return OsmAndNavSample(
                 routeActive = routeActive,

@@ -44,6 +44,7 @@ class ClusterBleManagerTest {
 
     private class Harness {
         lateinit var link: FakeBleLink
+        val failedFrames = mutableListOf<NavFrame>()
         val manager = ClusterBleManager(
             linkFactory = { onEvent ->
                 FakeBleLink().also {
@@ -51,7 +52,8 @@ class ClusterBleManagerTest {
                     link = it
                 }
             },
-            nowMs = { NOW_MS }
+            nowMs = { NOW_MS },
+            onNavWriteFailed = { failedFrames += it }
         )
     }
 
@@ -83,8 +85,12 @@ class ClusterBleManagerTest {
         assertEquals(1, h.link.refreshes)
 
         h.manager.disconnect()
+        h.manager.disconnect("Turn on Bluetooth to connect")
         h.manager.shutdown()
-        assertEquals(listOf("Disconnected by user", "Service stopped"), h.link.stops)
+        assertEquals(
+            listOf("Disconnected by user", "Turn on Bluetooth to connect", "Service stopped"),
+            h.link.stops
+        )
 
         val frame = navFrame(seq = 1)
         assertTrue(h.manager.sendNavFrame(frame))
@@ -101,11 +107,13 @@ class ClusterBleManagerTest {
     @Test
     fun `only an acknowledged nav write updates lastSentNav and txNavAckCount`() {
         val h = Harness()
+        val failed = navFrame(seq = 1)
         val acknowledged = navFrame(seq = 2)
 
-        h.link.onEvent(BleLinkEvent.NavWriteFailed("status=133"))
+        h.link.onEvent(BleLinkEvent.NavWriteFailed(failed, "status=133"))
         assertNull(h.manager.state.value.lastSentNav)
         assertEquals(0, h.manager.state.value.txNavAckCount)
+        assertEquals(listOf(failed), h.failedFrames)
 
         h.link.onEvent(BleLinkEvent.NavWriteAcknowledged(acknowledged))
         assertEquals(acknowledged, h.manager.state.value.lastSentNav)
@@ -177,6 +185,9 @@ class ClusterBleManagerTest {
         h.link.onEvent(BleLinkEvent.Ready(mtu = 256))
         assertEquals(ConnectionState.READY, h.manager.state.value.connectionState)
         assertEquals("Ready (MTU 256)", h.manager.state.value.statusMessage)
+
+        h.link.onEvent(BleLinkEvent.MtuChanged(mtu = 512))
+        assertEquals("Ready (MTU 512)", h.manager.state.value.statusMessage)
     }
 
     @Test

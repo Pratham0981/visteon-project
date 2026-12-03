@@ -316,4 +316,37 @@ class NavSourceCoordinatorTest {
         assertNull(coord.resetDemoToIdle())
         assertEquals(2, coord.snapshot().frame.seq)
     }
+
+    @Test
+    fun `preserves arrival state across transient REROUTING during final approach`() {
+        val coord = NavSourceCoordinator()
+        coord.selectSource(NavSourceMode.OSMAND)
+
+        coord.onOsmAndSample(
+            OsmAndNavSample(
+                routeActive = true,
+                directionDistanceM = 50,
+                directionTurnType = 1,
+                leftTimeSec = 10,
+                leftDistanceM = 50,
+                currentTurnName = "Visteon Gate"
+            )
+        )
+        val reroute = coord.onOsmAndSample(
+            OsmAndNavSample(
+                routeActive = true,
+                directionDistanceM = 20,
+                directionTurnType = 12,
+                nextTurnTypeCode = "OFFR",
+                leftTimeSec = 8,
+                leftDistanceM = 40
+            )
+        )
+        assertEquals(NavStatus.REROUTING, reroute?.status)
+
+        val arrived = coord.onOsmAndSample(OsmAndNavSample(routeActive = false))
+        assertNotNull(arrived)
+        assertEquals(NavStatus.ARRIVED, arrived!!.status)
+        assertEquals(NavManeuver.ARRIVE, arrived.maneuver)
+    }
 }

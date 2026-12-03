@@ -44,9 +44,13 @@ data class ClusterBleUiState(
  */
 class ClusterBleManager internal constructor(
     linkFactory: ((BleLinkEvent) -> Unit) -> BleLink,
-    private val nowMs: () -> Long
+    private val nowMs: () -> Long,
+    private val onNavWriteFailed: (NavFrame) -> Unit = {}
 ) {
-    constructor(context: Context) : this(
+    constructor(
+        context: Context,
+        onNavWriteFailed: (NavFrame) -> Unit = {}
+    ) : this(
         linkFactory = { onEvent ->
             BleLinkController(
                 transport = AndroidBleTransport(context.applicationContext),
@@ -54,7 +58,8 @@ class ClusterBleManager internal constructor(
                 onEvent = onEvent
             )
         },
-        nowMs = { System.currentTimeMillis() }
+        nowMs = { System.currentTimeMillis() },
+        onNavWriteFailed = onNavWriteFailed
     )
 
     private val timeFormat = SimpleDateFormat("HH:mm:ss", Locale.US)
@@ -70,8 +75,8 @@ class ClusterBleManager internal constructor(
         link.start()
     }
 
-    fun disconnect() {
-        link.stop("Disconnected by user")
+    fun disconnect(statusMessage: String = "Disconnected by user") {
+        link.stop(statusMessage)
     }
 
     fun requestTelemetryRefresh() {
@@ -116,8 +121,20 @@ class ClusterBleManager internal constructor(
                 )
             }
 
-            is BleLinkEvent.MtuChanged -> _state.update {
-                it.copy(negotiatedMtu = event.mtu)
+            is BleLinkEvent.MtuChanged -> _state.update { current ->
+                if (current.connectionState == ConnectionState.READY) {
+                    val degradedSuffix = if (current.statusMessage.contains("notifications degraded")) {
+                        ", notifications degraded"
+                    } else {
+                        ""
+                    }
+                    current.copy(
+                        negotiatedMtu = event.mtu,
+                        statusMessage = "Ready (MTU ${event.mtu}$degradedSuffix)"
+                    )
+                } else {
+                    current.copy(negotiatedMtu = event.mtu)
+                }
             }
 
             is BleLinkEvent.Ready -> _state.update {
@@ -165,7 +182,10 @@ class ClusterBleManager internal constructor(
                 )
             }
 
-            is BleLinkEvent.NavWriteFailed -> appendLog("Nav write failed (${event.reason})")
+            is BleLinkEvent.NavWriteFailed -> {
+                appendLog("Nav write failed (${event.reason})")
+                onNavWriteFailed(event.frame)
+            }
 
             is BleLinkEvent.Log -> appendLog(event.message)
         }

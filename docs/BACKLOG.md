@@ -30,7 +30,8 @@ Visual before-and-after diagrams live in [architecture-review-android-2026-12-02
 | 3 | **Give the OsmAnd link one testable seam:** ~550 lines of bind/poll/reconnect code have no test; put a Binder adapter seam + fake OsmAnd in front. | Worth exploring | `nav/OsmAndAidlClient.kt` | `ADirectionInfo` cannot be constructed directly in plain JVM tests, which sets the seam boundary. |
 | 4 | **Answer "has the route ended?" in one place:** Arrival logic is split across 4 places. | Worth exploring | `nav/OsmAndAidlClient.kt`, `nav/NavSourceCoordinator.kt`, `nav/OsmAndTurnMapper.kt` | — |
 | 5 | **Decide "ready to connect?" once:** Same 3 checks appear 5 times, and banner refreshes from 8 places. | Worth exploring | `MainActivity.kt`, `ble/ClusterBleService.kt`, `ble/ClusterBleManager.kt` | — |
-| — | **`POLISH-02` (Low):** Unregister old callback ID on `ipcHandler` before unbinding in `OsmAndAidlClient.connect(forceRebind = true)`. | Low | `nav/OsmAndAidlClient.kt` | Harmless to client state (`sessionToken` guards it), avoids leaving an extra callback in OsmAnd across manual reconnects. |
+
+*(Stage 3 resolved `C2`–`C10`, `D1`–`D3`, and `D6`–`D7`, including `POLISH-02` callback unregistration across `forceRebind` and `shutdown()`.)*
 
 ---
 

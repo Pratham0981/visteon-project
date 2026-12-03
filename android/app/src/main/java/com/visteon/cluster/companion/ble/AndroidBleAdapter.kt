@@ -55,14 +55,14 @@ internal class AndroidBleTransport(
 ) : BleTransport {
     private val mainHandler = Handler(Looper.getMainLooper())
     private val bluetoothManager =
-        appContext.getSystemService(Context.BLUETOOTH_SERVICE) as BluetoothManager
+        appContext.getSystemService(Context.BLUETOOTH_SERVICE) as? BluetoothManager
 
     private var scanner: BluetoothLeScanner? = null
     private var activeScanCallback: ScanCallback? = null
 
-    override fun isBluetoothSupported(): Boolean = bluetoothManager.adapter != null
+    override fun isBluetoothSupported(): Boolean = bluetoothManager?.adapter != null
 
-    override fun isBluetoothEnabled(): Boolean = bluetoothManager.adapter?.isEnabled == true
+    override fun isBluetoothEnabled(): Boolean = bluetoothManager?.adapter?.isEnabled == true
 
     override fun hasScanPermission(): Boolean = BlePermissions.hasScanPermission(appContext)
 
@@ -73,7 +73,7 @@ internal class AndroidBleTransport(
         onFound: (BleDevice, String?, Int) -> Unit,
         onFailed: (Int) -> Unit
     ): ScanStartResult {
-        val adapter: BluetoothAdapter = bluetoothManager.adapter ?: return ScanStartResult.ScannerUnavailable
+        val adapter: BluetoothAdapter = bluetoothManager?.adapter ?: return ScanStartResult.ScannerUnavailable
         val leScanner = adapter.bluetoothLeScanner ?: return ScanStartResult.ScannerUnavailable
 
         val filters = listOf(
@@ -122,6 +122,9 @@ internal class AndroidBleTransport(
         } catch (sec: SecurityException) {
             activeScanCallback = null
             ScanStartResult.SecurityError(sec.message)
+        } catch (_: IllegalStateException) {
+            activeScanCallback = null
+            ScanStartResult.ScannerUnavailable
         }
     }
 
@@ -134,6 +137,7 @@ internal class AndroidBleTransport(
                 scanner?.stopScan(callback)
             }
         } catch (_: SecurityException) {
+        } catch (_: IllegalStateException) {
         }
     }
 
@@ -249,16 +253,12 @@ internal class AndroidBleTransport(
             }
         }
 
-        val gatt = try {
-            androidDevice.connectGatt(
-                appContext,
-                false,
-                gattCallback,
-                BluetoothDevice.TRANSPORT_LE
-            )
-        } catch (_: SecurityException) {
-            null
-        } ?: return null
+        val gatt = androidDevice.connectGatt(
+            appContext,
+            false,
+            gattCallback,
+            BluetoothDevice.TRANSPORT_LE
+        ) ?: return null
         handle = AndroidGattLink(appContext, gatt)
         return handle
     }
@@ -296,6 +296,9 @@ internal class AndroidGattLink(
 
     @SuppressLint("MissingPermission")
     override fun dispatch(op: BleGattQueue.Operation): BleGattQueue.DispatchOutcome {
+        if (closed) {
+            return BleGattQueue.DispatchOutcome.Failed(reason = "GATT link closed")
+        }
         return when (op) {
             is BleGattQueue.Operation.ReadCharacteristic -> {
                 val ch = characteristicFor(op.targetUuid)
@@ -362,12 +365,21 @@ internal class AndroidGattLink(
     }
 
     @SuppressLint("MissingPermission")
-    override fun requestMtu(mtu: Int): Boolean = gatt.requestMtu(mtu)
+    override fun requestMtu(mtu: Int): Boolean {
+        if (closed) return false
+        return gatt.requestMtu(mtu)
+    }
 
     @SuppressLint("MissingPermission")
-    override fun discoverServices(): Boolean = gatt.discoverServices()
+    override fun discoverServices(): Boolean {
+        if (closed) return false
+        return gatt.discoverServices()
+    }
 
     override fun setupServices(): DiscoveredServices {
+        if (closed) {
+            return DiscoveredServices(hasNav = false, hasTelemetry = false, hasBattery = false)
+        }
         val clusterSvc = gatt.getService(BleConstants.CLUSTER_SERVICE_UUID)
         navChar = clusterSvc?.getCharacteristic(BleConstants.NAV_FRAME_CHAR_UUID)
         telemetryChar = clusterSvc?.getCharacteristic(BleConstants.TELEMETRY_CHAR_UUID)
@@ -387,6 +399,9 @@ internal class AndroidGattLink(
         charUuid: UUID,
         label: String
     ): NotificationPrepResult {
+        if (closed) {
+            return NotificationPrepResult.Failed("GATT link closed for $label")
+        }
         val characteristic = characteristicFor(charUuid)
             ?: return NotificationPrepResult.Failed("Missing characteristic for $label")
         if (!gatt.setCharacteristicNotification(characteristic, true)) {

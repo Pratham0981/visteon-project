@@ -89,13 +89,18 @@ class BleLinkTest {
         var requestMtuCalls = 0
         var discoverServicesCalls = 0
 
+        var dispatchOutcome: (BleGattQueue.Operation) -> BleGattQueue.DispatchOutcome = {
+            BleGattQueue.DispatchOutcome.Started
+        }
+        var failNotifPrep = false
+
         fun emit(event: TransportEvent) = onEvent(this, event)
 
         override val address: String = ADDRESS
 
         override fun dispatch(op: BleGattQueue.Operation): BleGattQueue.DispatchOutcome {
             dispatched += op
-            return BleGattQueue.DispatchOutcome.Started
+            return dispatchOutcome(op)
         }
 
         override fun requestMtu(mtu: Int): Boolean {
@@ -110,9 +115,14 @@ class BleLinkTest {
 
         override fun setupServices() = DiscoveredServices(hasNav = hasNav, hasTelemetry = hasTelemetry, hasBattery = hasBattery)
 
-        override fun prepareEnableNotifications(charUuid: UUID, label: String) = NotificationPrepResult.Ready(
-            BleGattQueue.Operation.WriteDescriptor(targetUuid = charUuid, payload = byteArrayOf(0x01, 0x00), label = label)
-        )
+        override fun prepareEnableNotifications(charUuid: UUID, label: String): NotificationPrepResult {
+            if (failNotifPrep) {
+                return NotificationPrepResult.Failed("local notif prep failed for $label")
+            }
+            return NotificationPrepResult.Ready(
+                BleGattQueue.Operation.WriteDescriptor(targetUuid = charUuid, payload = byteArrayOf(0x01, 0x00), label = label)
+            )
+        }
 
         override fun close() {
             closed = true
@@ -235,6 +245,8 @@ class BleLinkTest {
         h.clock.advance(BleConstants.GATT_OP_TIMEOUT_MS)
 
         assertTrue(link1.closed)
+        assertTrue(h.status() is BleLinkEvent.Ready)
+        h.clock.advance(1_000L)
         assertEquals(BleLinkEvent.Scanning, h.status())
         assertTrue(h.logs().any { it.contains("Recovering from GATT timeout") })
 
@@ -296,7 +308,7 @@ class BleLinkTest {
         assertTrue(h.link.sendNav(failed))
         link.emit(TransportEvent.CharacteristicWrite(BleConstants.NAV_FRAME_CHAR_UUID, 133))
         assertTrue(h.acknowledgedFrames().isEmpty())
-        assertEquals(listOf(BleLinkEvent.NavWriteFailed("status=133")), h.events.filterIsInstance<BleLinkEvent.NavWriteFailed>())
+        assertEquals(listOf(BleLinkEvent.NavWriteFailed(failed, "status=133")), h.events.filterIsInstance<BleLinkEvent.NavWriteFailed>())
 
         assertTrue(h.link.sendNav(confirmed))
         link.emit(TransportEvent.CharacteristicWrite(BleConstants.NAV_FRAME_CHAR_UUID, BleGattQueue.STATUS_SUCCESS))
@@ -312,6 +324,10 @@ class BleLinkTest {
             assertTrue(h.link.sendNav(navFrame(seq = attempt)))
             h.clock.advance(BleConstants.GATT_OP_TIMEOUT_MS)
             assertTrue(link.closed)
+            val expectedBackoff = 1_000L * (1 shl attempt)
+            h.clock.advance(expectedBackoff - 1L)
+            assertFalse(h.status() == BleLinkEvent.Scanning)
+            h.clock.advance(1L)
             assertEquals(BleLinkEvent.Scanning, h.status())
         }
 
@@ -336,6 +352,7 @@ class BleLinkTest {
             assertTrue(h.link.sendNav(navFrame(seq = 10 + n)))
             h.clock.advance(BleConstants.GATT_OP_TIMEOUT_MS)
             assertTrue(link.closed)
+            h.clock.advance(1_000L * (1 shl n))
         }
         assertEquals(BleLinkEvent.Scanning, h.status())
     }
@@ -379,6 +396,7 @@ class BleLinkTest {
         h.clock.advance(BleConstants.CONNECT_TIMEOUT_MS)
 
         assertTrue(wedgedLink.closed)
+        h.clock.advance(1_000L)
         assertEquals(BleLinkEvent.Scanning, h.status())
         assertTrue(h.logs().any { it.contains("GATT connect timeout") })
     }
@@ -409,7 +427,7 @@ class BleLinkTest {
     fun `service discovery that never finishes is closed after 8 seconds and recovery pauses after three`() {
         val h = Harness()
         h.link.start()
-        repeat(3) {
+        repeat(3) { attempt ->
             h.transport.scanOnFound!!(FakeBleDevice(), BleConstants.DEVICE_NAME, -52)
             val link = h.transport.links.last()
             link.emit(TransportEvent.Connected)
@@ -418,6 +436,7 @@ class BleLinkTest {
             h.clock.advance(BleConstants.DISCOVER_TIMEOUT_MS)
 
             assertTrue(link.closed)
+            h.clock.advance(1_000L * (1 shl attempt))
             assertEquals(BleLinkEvent.Scanning, h.status())
         }
 
@@ -564,8 +583,11 @@ class BleLinkTest {
             link.dispatched.map { it.kind }
         )
 
-        // The subscribe fails twice, then succeeds on the third attempt.
-        repeat(2) { link.emit(TransportEvent.DescriptorWrite(BleConstants.TELEMETRY_CHAR_UUID, 133)) }
+        // The subscribe fails twice (each retry delayed 200 ms), then succeeds on the third attempt.
+        repeat(2) {
+            link.emit(TransportEvent.DescriptorWrite(BleConstants.TELEMETRY_CHAR_UUID, 133))
+            h.clock.advance(200L)
+        }
         assertTrue(h.events.none { it is BleLinkEvent.NotificationsDegraded })
         link.emit(TransportEvent.DescriptorWrite(BleConstants.TELEMETRY_CHAR_UUID, BleGattQueue.STATUS_SUCCESS))
         assertTrue(h.logs().any { it.contains("Notifications enabled") })
@@ -576,7 +598,11 @@ class BleLinkTest {
         h2.link.start()
         val batteryLink = h2.connectToReady(hasBattery = true)
         batteryLink.emit(TransportEvent.CharacteristicRead(BleConstants.BATTERY_LEVEL_CHAR_UUID, byteArrayOf(50, 1), BleGattQueue.STATUS_SUCCESS))
-        repeat(3) { batteryLink.emit(TransportEvent.DescriptorWrite(BleConstants.BATTERY_LEVEL_CHAR_UUID, 133)) }
+        repeat(2) {
+            batteryLink.emit(TransportEvent.DescriptorWrite(BleConstants.BATTERY_LEVEL_CHAR_UUID, 133))
+            h2.clock.advance(200L)
+        }
+        batteryLink.emit(TransportEvent.DescriptorWrite(BleConstants.BATTERY_LEVEL_CHAR_UUID, 133))
         assertEquals(1, h2.events.count { it is BleLinkEvent.NotificationsDegraded })
         assertTrue(h2.logs().any { it.contains("notifications degraded") })
     }
@@ -621,5 +647,98 @@ class BleLinkTest {
         assertEquals(eventsBefore, h.events.size)
         assertTrue(link1.closed)
         assertFalse(link2.closed)
+    }
+
+    @Test
+    fun `telemetry reads and CCCD writes do not reset nav write timeout circuit breaker`() {
+        val h = Harness()
+        h.link.start()
+
+        fun completeSetupOps(link: FakeLink) {
+            link.emit(TransportEvent.CharacteristicRead(BleConstants.TELEMETRY_CHAR_UUID, ByteArray(8), BleGattQueue.STATUS_SUCCESS))
+            link.emit(TransportEvent.DescriptorWrite(BleConstants.TELEMETRY_CHAR_UUID, BleGattQueue.STATUS_SUCCESS))
+            link.emit(TransportEvent.CharacteristicRead(BleConstants.BATTERY_LEVEL_CHAR_UUID, byteArrayOf(80), BleGattQueue.STATUS_SUCCESS))
+            link.emit(TransportEvent.DescriptorWrite(BleConstants.BATTERY_LEVEL_CHAR_UUID, BleGattQueue.STATUS_SUCCESS))
+        }
+
+        repeat(3) { attempt ->
+            val link = h.connectToReady(hasTelemetry = true, hasBattery = true)
+            completeSetupOps(link)
+            if (attempt == 1) {
+                // Synchronous status=201 write rejection and failed read also must NOT reset breaker.
+                link.dispatchOutcome = { op ->
+                    if (op.targetUuid == BleConstants.NAV_FRAME_CHAR_UUID) {
+                        BleGattQueue.DispatchOutcome.Failed(status = 201, reason = "status=201")
+                    } else {
+                        BleGattQueue.DispatchOutcome.Started
+                    }
+                }
+                assertFalse(h.link.sendNav(navFrame(seq = 50)))
+                link.dispatchOutcome = { BleGattQueue.DispatchOutcome.Started }
+
+                h.link.refreshTelemetry()
+                link.emit(TransportEvent.CharacteristicRead(BleConstants.TELEMETRY_CHAR_UUID, ByteArray(0), 133))
+                link.emit(TransportEvent.CharacteristicRead(BleConstants.BATTERY_LEVEL_CHAR_UUID, ByteArray(0), 133))
+            }
+            assertTrue(h.link.sendNav(navFrame(seq = attempt + 1)))
+            h.clock.advance(BleConstants.GATT_OP_TIMEOUT_MS)
+            assertTrue(link.closed)
+            h.clock.advance(1_000L * (1 shl attempt))
+            assertEquals(BleLinkEvent.Scanning, h.status())
+        }
+
+        val finalLink = h.connectToReady(hasTelemetry = true, hasBattery = true)
+        completeSetupOps(finalLink)
+        assertTrue(h.link.sendNav(navFrame(seq = 99)))
+        h.clock.advance(BleConstants.GATT_OP_TIMEOUT_MS)
+        assertTrue(finalLink.closed)
+        assertEquals(
+            BleLinkEvent.Disconnected("GATT timeout recovery paused after 3 attempts"),
+            h.status()
+        )
+    }
+
+    @Test
+    fun `MTU is clamped and local notification prep failure emits NotificationsDegraded`() {
+        val h = Harness()
+        h.link.start()
+        h.transport.nextLink = { FakeLink(hasTelemetry = true).apply { failNotifPrep = true } }
+        h.transport.scanOnFound!!(FakeBleDevice(), BleConstants.DEVICE_NAME, -55)
+        val link = h.transport.links.last()
+        link.emit(TransportEvent.Connected)
+        link.emit(TransportEvent.MtuChanged(1024, BleGattQueue.STATUS_SUCCESS))
+        link.emit(TransportEvent.ServicesDiscovered(BleGattQueue.STATUS_SUCCESS))
+
+        assertEquals(BleLinkEvent.Ready(517), h.status())
+        assertEquals(1, h.events.count { it is BleLinkEvent.NotificationsDegraded })
+        assertEquals(1, link.discoverServicesCalls)
+
+        // Late MtuChanged in READY updates MTU without re-running service discovery.
+        link.emit(TransportEvent.MtuChanged(10, BleGattQueue.STATUS_SUCCESS))
+        assertTrue(h.events.contains(BleLinkEvent.MtuChanged(23)))
+        assertEquals(1, link.discoverServicesCalls)
+    }
+
+    @Test
+    fun `stop cancels pending recovery scan backoff and CCCD retries`() {
+        val h = Harness()
+        h.link.start()
+        val link = h.connectToReady(hasTelemetry = true)
+        link.emit(TransportEvent.CharacteristicRead(BleConstants.TELEMETRY_CHAR_UUID, ByteArray(8), BleGattQueue.STATUS_SUCCESS))
+        link.emit(TransportEvent.DescriptorWrite(BleConstants.TELEMETRY_CHAR_UUID, 133))
+        // Pending 200 ms CCCD retry exists; disconnect cancels it.
+        h.link.stop("Disconnected by user")
+        h.clock.advance(500L)
+        assertEquals(2, link.dispatched.size)
+
+        // Timeout schedules 1000 ms scan backoff; stop() before 1000 ms prevents scan restart.
+        h.link.start()
+        val link2 = h.connectToReady()
+        assertTrue(h.link.sendNav(navFrame(seq = 1)))
+        h.clock.advance(BleConstants.GATT_OP_TIMEOUT_MS)
+        h.link.stop("Stopped during backoff")
+        h.clock.advance(5_000L)
+        assertEquals(BleLinkEvent.Disconnected("Stopped during backoff"), h.status())
+        assertTrue(link2.closed)
     }
 }

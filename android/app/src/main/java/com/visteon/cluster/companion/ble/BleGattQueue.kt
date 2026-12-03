@@ -57,7 +57,8 @@ class BleGattQueue internal constructor(
             override val operation: Operation.WriteCharacteristic,
             override val sessionId: Long,
             val status: Int?,
-            val reason: String
+            val reason: String,
+            val fromRemoteCallback: Boolean = true
         ) : WriteOutcome()
     }
 
@@ -74,7 +75,8 @@ class BleGattQueue internal constructor(
             override val operation: Operation.WriteDescriptor,
             override val sessionId: Long,
             val status: Int?,
-            val reason: String
+            val reason: String,
+            val fromRemoteCallback: Boolean = true
         ) : DescriptorWriteOutcome()
     }
 
@@ -86,7 +88,7 @@ class BleGattQueue internal constructor(
     ) {
         class ReadCharacteristic(
             targetUuid: UUID
-        ) : Operation(OpKind.READ_CHAR, targetUuid)
+        ) : Operation(OpKind.READ_CHAR, targetUuid, coalesceKey = "READ_$targetUuid")
 
         class WriteCharacteristic(
             targetUuid: UUID,
@@ -128,6 +130,7 @@ class BleGattQueue internal constructor(
     private var nextSessionId: Long = 1L
     private var nextOpToken: Long = 1L
     private var sessionWedged: Boolean = false
+    private var isDraining: Boolean = false
 
     private val timeoutRunnable = Runnable {
         val timedOut = inFlight ?: return@Runnable
@@ -162,8 +165,8 @@ class BleGattQueue internal constructor(
             }
         }
         pending.addLast(op)
-        drainNext()
-        return true
+        val failedImmediately = drainNext(trackedOp = op)
+        return !failedImmediately
     }
 
     fun onCharacteristicWrite(sessionId: Long, uuid: UUID, status: Int): WriteOutcome? {
@@ -176,7 +179,8 @@ class BleGattQueue internal constructor(
                 operation = writeOp,
                 sessionId = current.sessionId,
                 status = status,
-                reason = "status=$status"
+                reason = "status=$status",
+                fromRemoteCallback = true
             )
         }
         onWriteOutcome(outcome)
@@ -203,7 +207,8 @@ class BleGattQueue internal constructor(
                     operation = descOp,
                     sessionId = current.sessionId,
                     status = status,
-                    reason = "status=$status"
+                    reason = "status=$status",
+                    fromRemoteCallback = true
                 )
             }
             onDescriptorOutcome(outcome)
@@ -240,56 +245,78 @@ class BleGattQueue internal constructor(
         return current
     }
 
-    private fun drainNext() {
-        val session = activeSession ?: return
-        if (sessionWedged || inFlight != null || pending.isEmpty()) {
-            return
+    private fun drainNext(trackedOp: Operation? = null): Boolean {
+        if (isDraining) {
+            return false
         }
+        var trackedFailed = false
+        isDraining = true
+        try {
+            while (true) {
+                val session = activeSession ?: break
+                if (sessionWedged || inFlight != null || pending.isEmpty()) {
+                    break
+                }
 
-        val sessionId = activeSessionId
-        val next = pending.removeFirst()
-        val entry = InFlightOperation(
-            token = nextOpToken++,
-            sessionId = sessionId,
-            operation = next
-        )
-        inFlight = entry
-        scheduler.schedule(timeoutMs, timeoutRunnable)
-
-        val outcome = try {
-            session.dispatch(next)
-        } catch (sec: SecurityException) {
-            DispatchOutcome.Failed(reason = "security error: ${sec.message}")
-        }
-
-        if (outcome is DispatchOutcome.Failed) {
-            // Only clear if timeout/detach didn't already replace this entry.
-            if (inFlight?.token == entry.token) {
-                scheduler.cancel(timeoutRunnable)
-                inFlight = null
-            }
-            onLog("Failed to start GATT ${describe(next)} (${outcome.reason})")
-            if (next is Operation.WriteCharacteristic) {
-                onWriteOutcome(
-                    WriteOutcome.Failed(
-                        operation = next,
-                        sessionId = sessionId,
-                        status = outcome.status,
-                        reason = outcome.reason
-                    )
+                val sessionId = activeSessionId
+                val next = pending.removeFirst()
+                val entry = InFlightOperation(
+                    token = nextOpToken++,
+                    sessionId = sessionId,
+                    operation = next
                 )
-            } else if (next is Operation.WriteDescriptor) {
-                onDescriptorOutcome(
-                    DescriptorWriteOutcome.Failed(
-                        operation = next,
-                        sessionId = sessionId,
-                        status = outcome.status,
-                        reason = outcome.reason
+                inFlight = entry
+                scheduler.schedule(timeoutMs, timeoutRunnable)
+
+                val outcome = try {
+                    session.dispatch(next)
+                } catch (sec: SecurityException) {
+                    DispatchOutcome.Failed(reason = "security error: ${sec.message}")
+                } catch (iae: IllegalArgumentException) {
+                    DispatchOutcome.Failed(reason = "invalid argument: ${iae.message}")
+                } catch (ise: IllegalStateException) {
+                    DispatchOutcome.Failed(reason = "illegal state: ${ise.message}")
+                }
+
+                if (outcome !is DispatchOutcome.Failed) {
+                    break
+                }
+
+                if (next === trackedOp) {
+                    trackedFailed = true
+                }
+                // Only clear if timeout/detach didn't already replace this entry.
+                if (inFlight?.token == entry.token) {
+                    scheduler.cancel(timeoutRunnable)
+                    inFlight = null
+                }
+                onLog("Failed to start GATT ${describe(next)} (${outcome.reason})")
+                if (next is Operation.WriteCharacteristic) {
+                    onWriteOutcome(
+                        WriteOutcome.Failed(
+                            operation = next,
+                            sessionId = sessionId,
+                            status = outcome.status,
+                            reason = outcome.reason,
+                            fromRemoteCallback = false
+                        )
                     )
-                )
+                } else if (next is Operation.WriteDescriptor) {
+                    onDescriptorOutcome(
+                        DescriptorWriteOutcome.Failed(
+                            operation = next,
+                            sessionId = sessionId,
+                            status = outcome.status,
+                            reason = outcome.reason,
+                            fromRemoteCallback = false
+                        )
+                    )
+                }
             }
-            drainNext()
+        } finally {
+            isDraining = false
         }
+        return trackedFailed
     }
 
     private fun describe(op: Operation): String = when (op) {

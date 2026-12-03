@@ -5,8 +5,11 @@ import android.app.NotificationChannel
 import android.app.NotificationManager
 import android.app.PendingIntent
 import android.app.Service
+import android.bluetooth.BluetoothAdapter
+import android.content.BroadcastReceiver
 import android.content.Context
 import android.content.Intent
+import android.content.IntentFilter
 import android.content.pm.ServiceInfo
 import android.os.Binder
 import android.os.Build
@@ -14,6 +17,7 @@ import android.os.Handler
 import android.os.IBinder
 import android.os.Looper
 import androidx.core.app.NotificationCompat
+import androidx.core.content.ContextCompat
 import com.visteon.cluster.companion.MainActivity
 import com.visteon.cluster.companion.R
 import com.visteon.cluster.companion.nav.NavSourceCoordinator
@@ -75,6 +79,12 @@ internal class NavStatePublisher(
         publish { onOsmAndSample(sample) }
 
     fun resetOsmAndToIdle(): NavUiSnapshot = publish { resetOsmAndToIdle() }
+
+    fun onNavWriteFailed(frame: NavFrame) {
+        if (frame.seq == navCoordinator.snapshot().frame.seq) {
+            pendingUnsentFrame = true
+        }
+    }
 
     fun onConnectionStateChanged(connectionState: ConnectionState) {
         val becameReady = lastConnectionState != ConnectionState.READY &&
@@ -139,8 +149,19 @@ class ClusterBleService : Service() {
 
     private var isForegroundActive = false
     private var hasActiveBleSession = false
+    private var isBtReceiverRegistered = false
     private var lastNotificationBody: String? = null
     private var lastStartId = 0
+
+    private val bluetoothStateReceiver = object : BroadcastReceiver() {
+        override fun onReceive(context: Context?, intent: Intent?) {
+            if (intent?.action != BluetoothAdapter.ACTION_STATE_CHANGED) return
+            val state = intent.getIntExtra(BluetoothAdapter.EXTRA_STATE, BluetoothAdapter.ERROR)
+            if (state == BluetoothAdapter.STATE_TURNING_OFF || state == BluetoothAdapter.STATE_OFF) {
+                disconnect("Turn on Bluetooth to connect")
+            }
+        }
+    }
 
     val bleState: StateFlow<ClusterBleUiState> get() = bleManager.state
     val navState: StateFlow<NavUiSnapshot> get() = navPublisher.navState
@@ -157,7 +178,19 @@ class ClusterBleService : Service() {
     override fun onCreate() {
         super.onCreate()
         ensureNotificationChannel()
-        bleManager = ClusterBleManager(this)
+        bleManager = ClusterBleManager(
+            context = this,
+            onNavWriteFailed = { frame -> navPublisher.onNavWriteFailed(frame) }
+        )
+        if (!isBtReceiverRegistered) {
+            ContextCompat.registerReceiver(
+                this,
+                bluetoothStateReceiver,
+                IntentFilter(BluetoothAdapter.ACTION_STATE_CHANGED),
+                ContextCompat.RECEIVER_NOT_EXPORTED
+            )
+            isBtReceiverRegistered = true
+        }
         osmAndClient = OsmAndAidlClient(
             context = this,
             onState = { status, pkg, message ->
@@ -225,6 +258,13 @@ class ClusterBleService : Service() {
 
     override fun onDestroy() {
         simHandler.removeCallbacks(simTickRunnable)
+        if (isBtReceiverRegistered) {
+            try {
+                unregisterReceiver(bluetoothStateReceiver)
+            } catch (_: IllegalArgumentException) {
+            }
+            isBtReceiverRegistered = false
+        }
         osmAndClient.shutdown()
         bleManager.shutdown()
         serviceScope.cancel()
@@ -233,10 +273,10 @@ class ClusterBleService : Service() {
 
     fun isBluetoothEnabled(): Boolean = bleManager.isBluetoothEnabled()
 
-    fun disconnect() {
+    fun disconnect(statusMessage: String = "Disconnected by user") {
         hasActiveBleSession = false
         pauseDemoRoute()
-        bleManager.disconnect()
+        bleManager.disconnect(statusMessage)
         stopForegroundCompat()
         stopSelfCompat()
     }

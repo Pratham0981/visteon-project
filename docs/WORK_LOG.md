@@ -17,7 +17,8 @@ Active work log for the Digital Instrument Cluster BLE subsystem. Detailed logs 
 | **Step 5A — Waveshare 5" RGB LCD** | 2026-12-01 | `9c0db0f` | `800×480` RGB565 dashboard (`target_esp32s3_lcd5`), vendored libs in `lib_target/`, live OsmAnd~ OTA verified |
 | **Android `BleLink` Seam Refactor** | 2026-12-02 | `4f0eea1`, `b3692e6`, `9342038`, `7bf3dfd`, `d7709fc` | Isolated Android BLE behind `BleLink`/`AndroidBleAdapter.kt` (`71/71` Android tests, `0` lint errors) |
 | **Audit Fixes — Stage 1 (Crash & Safety)** | 2026-12-03 | `ee06fe3` | Safe service startup, BT `STATE_TURNING_ON` resume, `fillRect`/`drawText` bounds guard, mirrored `UTURN_RIGHT` (`78/78` Android, `17/17` C++) |
-| **Audit Fixes — Stage 2 (Firmware, NimBLE, LCD & Shared `I2C0`)** | 2026-12-03 | `B1`, `A1`–`A9`, `B3`–`B4`, `B6` | Shared legacy `I2C0` + `ADS1115` driver, NimBLE lifecycle/peer limit/notify guards, `loop()`/HWCDC unblock, independent 1 Hz timers + inverted curve math, double-FB VSYNC + UTF-8 (`24/24` C++, both `pio` envs OK) |
+| **Audit Fixes — Stage 2 (Firmware, NimBLE, LCD & Shared `I2C0`)** | 2026-12-03 | `9d75b86` | Shared legacy `I2C0` + `ADS1115` driver, NimBLE lifecycle/peer limit/notify guards, `loop()`/HWCDC unblock, independent 1 Hz timers + inverted curve math, double-FB VSYNC + UTF-8 (`24/24` C++, both `pio` envs OK) |
+| **Audit Fixes — Stage 3 (Android BLE & OsmAnd)** | 2026-12-03 | `C2`–`C10`, `D1`–`D3`, `D6`–`D7` | BT power-off receiver, `BleGattQueue` iterative drain/read coalescing/sync failure propagation, circuit breaker/CCCD/scan backoffs, MTU guard, OsmAnd route-active/TTL/arrival/binder fixes (`86/86` Android, `0` lint errors) |
 
 ---
 
@@ -114,3 +115,24 @@ The 14 existing host tests passed. They exercise protocol and scheduler logic. D
   - `bench_esp32s3`: `SUCCESS` (`592,689 B` image, `RAM 10.3%`, `Flash 17.4%`).
   - `target_esp32s3_lcd5`: `SUCCESS` (`676,293 B` image, `RAM 10.7%`, `Flash 10.1%`).
 - **Not run (requires user confirmation):** Hardware flash (`pio run -t upload`) and live `ADS1115`/`LCD`/`BLE` device check.
+
+---
+
+## Audit Fixes — Stage 3: Android BLE State Machine & OsmAnd Navigation Fixes (2026-12-03)
+
+### Changes Applied (`C2`–`C10`, `D1`–`D3`, `D6`–`D7`)
+- **`C2`, `C9` (`ClusterBleService.kt`, `AndroidBleAdapter.kt`):** Registered `BluetoothAdapter.ACTION_STATE_CHANGED` `BroadcastReceiver` in `ClusterBleService` (`onCreate()`/`onDestroy()`) to tear down the BLE link with `"Turn on Bluetooth to connect"` on `STATE_TURNING_OFF`/`STATE_OFF`; caught `IllegalStateException` in `AndroidBleTransport.startScan()`/`stopScan()`, used `as? BluetoothManager`, let `SecurityException` propagate from `connect()`, and guarded all `AndroidGattLink` operations with `if (closed)`.
+- **`C3`, `C4`, `C5`, `C6`, `C7`, `C8`, `C10` (`BleGattQueue.kt`, `BleLink.kt`, `ClusterBleManager.kt`, `ClusterBleService.kt`):**
+  - Added `fromRemoteCallback` to `WriteOutcome.Failed`/`DescriptorWriteOutcome.Failed`; gated `consecutiveTimeoutRecoveries` resets on `STATUS_SUCCESS` / matching timed-out `OpKind` (plus a 30 s `READY` stability window).
+  - Converted `BleGattQueue.drainNext()` to an iterative `while` loop with `isDraining` guard and `IllegalArgumentException`/`IllegalStateException` catches; scheduled CCCD retries with 200 ms `clock.postDelayed` backoff cancelled on detach; scheduled timeout recovery scans with `1_000L * (1 shl (attempts - 1))` cancellable exponential backoff.
+  - Returned `false` from `BleGattQueue.enqueue()` on synchronous dispatch failure, carried `NavFrame` in `BleLinkEvent.NavWriteFailed(frame, reason)`, and wired `NavStatePublisher.onNavWriteFailed(frame)` in `ClusterBleService` so failed sync/async writes set `pendingUnsentFrame = true`.
+  - Clamped `onMtuChanged()` to `23..517`, gated `safeDiscoverServices()` on `phase == Phase.DISCOVERING && !discoveryStarted`, refreshed `ClusterBleManager` `statusMessage` on `MtuChanged` when `READY`, coalesced `Operation.ReadCharacteristic` by UUID (`"READ_$targetUuid"`), and emitted `NotificationsDegraded` when local notification prep fails.
+- **`D1`–`D3`, `D6`–`D7` (`OsmAndAidlClient.kt`, `OsmAndTurnMapper.kt`, `NavSourceCoordinator.kt`):**
+  - Required meaningful turn keys (`!nextType.isNullOrBlank() || (nextDist != null && nextDist >= 0)`) and `directionTurnType > 0` in `hasTurnInfo()`/`extractNavSample()`.
+  - Scoped `DIRECTION_STALE_TTL_MS` expiration to `leftDistanceM <= 0` so highway straightaways do not drop `lastDirectionInfo`, and updated `OsmAndTurnMapper.toNavFrame()` to fall back to `STRAIGHT`/`NONE` instead of `ARRIVE` when `leftDistanceM > ARRIVAL_WINDOW_M`.
+  - Returned `null` from `OsmAndTurnMapper.approachDistanceM()` when distance is unknown, required `prevApproachDistanceM in 1..ARRIVAL_WINDOW_M` (or `0` after positive distance) for arrival, and preserved `wasOsmAndNavigating` / `prevOsmAndApproachDistM` across transient `REROUTING` samples in `NavSourceCoordinator`.
+  - Unregistered prior `navCallbackId` via `CountDownLatch` (`200 ms` wait) before unbinding on `connect(forceRebind = true)` (`POLISH-02`) and `teardownSession(unbindSynchronously = true)`, and called `unbindService()` when `context.bindService()` returns `false`.
+
+### Verification
+- **Android Gradle (`cd android && ./gradlew lintDebug testDebugUnitTest assembleDebug`):** `BUILD SUCCESSFUL`; `86/86` JVM unit tests passed across `11` suites (`0` skipped, `0` failed); `lintDebug` reported `0` errors (`56` warnings); `assembleDebug` succeeded.
+- **Not run (requires user confirmation):** Live phone install (`adb install -r`) and 6-step phone smoke check on `I2404`.

@@ -69,7 +69,7 @@ internal sealed class BleLinkEvent {
     /** The Cluster device acknowledged a navigation write. */
     data class NavWriteAcknowledged(val frame: NavFrame) : BleLinkEvent()
 
-    data class NavWriteFailed(val reason: String) : BleLinkEvent()
+    data class NavWriteFailed(val frame: NavFrame, val reason: String) : BleLinkEvent()
 
     data class Log(val message: String) : BleLinkEvent()
 }
@@ -172,7 +172,7 @@ internal class BleLinkController(
         onWriteOutcome = { outcome -> handleWriteOutcome(outcome) },
         onDescriptorOutcome = { outcome -> handleDescriptorOutcome(outcome) },
         onTimeoutRecovery = { op, _ ->
-            recoverFromTimeout("GATT timeout on ${op.targetUuid.toString().take(8)}")
+            recoverFromTimeout("GATT timeout on ${op.targetUuid.toString().take(8)}", op.kind)
         },
         onLog = { message -> emit(BleLinkEvent.Log(message)) }
     )
@@ -186,6 +186,16 @@ internal class BleLinkController(
     private var hasTelemetryChar = false
     private var hasBatteryChar = false
     private var consecutiveTimeoutRecoveries = 0
+    private var timedOutOpKind: BleGattQueue.OpKind? = null
+    private var pendingRecoveryScanRunnable: Runnable? = null
+    private val pendingCccdRetries = mutableListOf<Runnable>()
+
+    private val stabilityResetRunnable = Runnable {
+        if (phase == Phase.READY && consecutiveTimeoutRecoveries > 0) {
+            consecutiveTimeoutRecoveries = 0
+            timedOutOpKind = null
+        }
+    }
 
     private val scanTimeoutRunnable = Runnable {
         if (phase == Phase.SCANNING) {
@@ -217,14 +227,18 @@ internal class BleLinkController(
 
     override fun start() {
         clock.runOnMain {
+            cancelPendingRecoveryScan()
             consecutiveTimeoutRecoveries = 0
+            timedOutOpKind = null
             startScan()
         }
     }
 
     override fun stop(statusMessage: String) {
         clock.runOnMain {
+            cancelPendingRecoveryScan()
             consecutiveTimeoutRecoveries = 0
+            timedOutOpKind = null
             close(statusMessage)
         }
     }
@@ -253,6 +267,7 @@ internal class BleLinkController(
 
     private fun queueNav(frame: NavFrame): Boolean {
         if (phase != Phase.READY || !hasNavChar) {
+            emit(BleLinkEvent.NavWriteFailed(frame, "Not connected"))
             return false
         }
         val maxAttPayload = (negotiatedMtu - 3).coerceAtLeast(NavProtocol.HEADER_SIZE)
@@ -383,8 +398,8 @@ internal class BleLinkController(
                     uuid = event.uuid,
                     status = event.status
                 ) ?: return
-                consecutiveTimeoutRecoveries = 0
                 if (event.status == BleGattQueue.STATUS_SUCCESS) {
+                    resetRecoveryBreakerIfMatches(BleGattQueue.OpKind.READ_CHAR)
                     emit(BleLinkEvent.ValueReceived(event.uuid, event.value, isNotification = false))
                 } else {
                     log("Read failed for ${event.uuid.toString().take(8)}: status=${event.status}")
@@ -434,13 +449,14 @@ internal class BleLinkController(
     private fun onMtuChanged(link: TransportLink, mtu: Int, status: Int) {
         clock.removeCallbacks(mtuTimeoutRunnable)
         if (status == BleGattQueue.STATUS_SUCCESS) {
-            negotiatedMtu = mtu
-            emit(BleLinkEvent.MtuChanged(mtu))
-            log("MTU updated: $mtu bytes (max ATT payload ${mtu - 3} B)")
+            val clamped = mtu.coerceIn(23, 517)
+            negotiatedMtu = clamped
+            emit(BleLinkEvent.MtuChanged(clamped))
+            log("MTU updated: $clamped bytes (max ATT payload ${clamped - 3} B)")
         } else {
             log("MTU request failed (status=$status), keeping $negotiatedMtu")
         }
-        if (!discoveryStarted) {
+        if (phase == Phase.DISCOVERING && !discoveryStarted) {
             safeDiscoverServices(link)
         }
     }
@@ -470,6 +486,14 @@ internal class BleLinkController(
         }
 
         phase = Phase.READY
+        if (consecutiveTimeoutRecoveries > 0) {
+            if (timedOutOpKind == null) {
+                consecutiveTimeoutRecoveries = 0
+            } else {
+                clock.removeCallbacks(stabilityResetRunnable)
+                clock.postDelayed(RECOVERY_STABILITY_WINDOW_MS, stabilityResetRunnable)
+            }
+        }
         emit(BleLinkEvent.Ready(negotiatedMtu))
         log("GATT ready: Nav=$hasNavChar, Tel=$hasTelemetryChar, BAS=$hasBatteryChar")
 
@@ -507,7 +531,12 @@ internal class BleLinkController(
         }
         when (result) {
             is NotificationPrepResult.Ready -> gattQueue.enqueue(result.op)
-            is NotificationPrepResult.Failed -> log(result.reason)
+            is NotificationPrepResult.Failed -> {
+                log(result.reason)
+                if (phase == Phase.READY) {
+                    emit(BleLinkEvent.NotificationsDegraded)
+                }
+            }
         }
     }
 
@@ -515,22 +544,18 @@ internal class BleLinkController(
         if (outcome.sessionId != activeSessionId) {
             return
         }
+        val failedFrame = outcome.operation.tag as? NavFrame
         when (outcome) {
             is BleGattQueue.WriteOutcome.Acknowledged -> {
-                consecutiveTimeoutRecoveries = 0
-                if (outcome.operation.targetUuid == BleConstants.NAV_FRAME_CHAR_UUID) {
-                    (outcome.operation.tag as? NavFrame)?.let { frame ->
-                        emit(BleLinkEvent.NavWriteAcknowledged(frame))
-                    }
+                resetRecoveryBreakerIfMatches(BleGattQueue.OpKind.WRITE_CHAR)
+                if (outcome.operation.targetUuid == BleConstants.NAV_FRAME_CHAR_UUID && failedFrame != null) {
+                    emit(BleLinkEvent.NavWriteAcknowledged(failedFrame))
                 }
             }
 
             is BleGattQueue.WriteOutcome.Failed -> {
-                if (outcome.status != null) {
-                    consecutiveTimeoutRecoveries = 0
-                }
-                if (outcome.operation.targetUuid == BleConstants.NAV_FRAME_CHAR_UUID) {
-                    emit(BleLinkEvent.NavWriteFailed(outcome.reason))
+                if (outcome.operation.targetUuid == BleConstants.NAV_FRAME_CHAR_UUID && failedFrame != null) {
+                    emit(BleLinkEvent.NavWriteFailed(failedFrame, outcome.reason))
                 }
             }
         }
@@ -543,21 +568,27 @@ internal class BleLinkController(
         val charTag = outcome.operation.targetUuid.toString().take(8)
         when (outcome) {
             is BleGattQueue.DescriptorWriteOutcome.Acknowledged -> {
-                consecutiveTimeoutRecoveries = 0
+                resetRecoveryBreakerIfMatches(BleGattQueue.OpKind.WRITE_DESC)
                 log("Notifications enabled for $charTag")
             }
 
             is BleGattQueue.DescriptorWriteOutcome.Failed -> {
-                if (outcome.status != null) {
-                    consecutiveTimeoutRecoveries = 0
-                }
                 if (outcome.operation.attempt < MAX_CCCD_WRITE_ATTEMPTS) {
                     val retryOp = outcome.operation.retry()
+                    val retrySessionId = outcome.sessionId
                     log(
                         "CCCD write failed for $charTag (${outcome.reason}); " +
                             "retrying (${retryOp.attempt}/$MAX_CCCD_WRITE_ATTEMPTS)"
                     )
-                    gattQueue.enqueue(retryOp)
+                    lateinit var retryTask: Runnable
+                    retryTask = Runnable {
+                        pendingCccdRetries.remove(retryTask)
+                        if (retrySessionId == activeSessionId && phase == Phase.READY) {
+                            gattQueue.enqueue(retryOp)
+                        }
+                    }
+                    pendingCccdRetries.add(retryTask)
+                    clock.postDelayed(CCCD_RETRY_DELAY_MS, retryTask)
                 } else {
                     log(
                         "CCCD write failed for $charTag (${outcome.reason}) " +
@@ -571,9 +602,18 @@ internal class BleLinkController(
         }
     }
 
-    private fun recoverFromTimeout(reason: String) {
+    private fun resetRecoveryBreakerIfMatches(opKind: BleGattQueue.OpKind) {
+        if (consecutiveTimeoutRecoveries > 0 && (timedOutOpKind == null || timedOutOpKind == opKind)) {
+            consecutiveTimeoutRecoveries = 0
+            timedOutOpKind = null
+            clock.removeCallbacks(stabilityResetRunnable)
+        }
+    }
+
+    private fun recoverFromTimeout(reason: String, opKind: BleGattQueue.OpKind? = null) {
         stopScan()
         detachAndCloseLink()
+        timedOutOpKind = opKind
 
         consecutiveTimeoutRecoveries += 1
         if (consecutiveTimeoutRecoveries > MAX_CONSECUTIVE_TIMEOUT_RECOVERIES) {
@@ -587,17 +627,37 @@ internal class BleLinkController(
             "Recovering from $reason " +
                 "(attempt $consecutiveTimeoutRecoveries/$MAX_CONSECUTIVE_TIMEOUT_RECOVERIES)"
         )
-        startScan()
+        if (!transport.isBluetoothEnabled()) {
+            close("Turn on Bluetooth to connect")
+            return
+        }
+        val backoffMs = SCAN_RECOVERY_BASE_DELAY_MS * (1L shl (consecutiveTimeoutRecoveries - 1))
+        cancelPendingRecoveryScan()
+        val task = Runnable {
+            pendingRecoveryScanRunnable = null
+            startScan()
+        }
+        pendingRecoveryScanRunnable = task
+        clock.postDelayed(backoffMs, task)
+    }
+
+    private fun cancelPendingRecoveryScan() {
+        pendingRecoveryScanRunnable?.let { clock.removeCallbacks(it) }
+        pendingRecoveryScanRunnable = null
     }
 
     private fun cancelPhaseTimeouts() {
         clock.removeCallbacks(connectTimeoutRunnable)
         clock.removeCallbacks(mtuTimeoutRunnable)
         clock.removeCallbacks(discoverTimeoutRunnable)
+        clock.removeCallbacks(stabilityResetRunnable)
     }
 
     private fun detachAndCloseLink() {
         cancelPhaseTimeouts()
+        cancelPendingRecoveryScan()
+        pendingCccdRetries.forEach { clock.removeCallbacks(it) }
+        pendingCccdRetries.clear()
         activeSessionId = gattQueue.attachSession(null)
         discoveryStarted = false
         negotiatedMtu = 23
@@ -611,6 +671,7 @@ internal class BleLinkController(
     }
 
     private fun close(statusMessage: String) {
+        cancelPendingRecoveryScan()
         stopScan()
         detachAndCloseLink()
         emit(BleLinkEvent.Disconnected(statusMessage))
@@ -623,5 +684,8 @@ internal class BleLinkController(
     private companion object {
         const val MAX_CONSECUTIVE_TIMEOUT_RECOVERIES = 3
         const val MAX_CCCD_WRITE_ATTEMPTS = 3
+        const val CCCD_RETRY_DELAY_MS = 200L
+        const val SCAN_RECOVERY_BASE_DELAY_MS = 1_000L
+        const val RECOVERY_STABILITY_WINDOW_MS = 30_000L
     }
 }

@@ -45,7 +45,8 @@ class NavSourceCoordinator(
     private var osmAndPackage: String? = null
     private var osmAndMessage = "OsmAnd not connected."
     private var wasOsmAndNavigating = false
-    private var prevOsmAndApproachDistM = 0
+    private var prevOsmAndApproachDistM: Int? = null
+    private var sawPositiveOsmAndDist = false
     private var latestOsmAndFrame = idleFrame(seq = 0)
 
     fun snapshot(): NavUiSnapshot {
@@ -165,15 +166,21 @@ class NavSourceCoordinator(
                 sample = sample,
                 seq = seq,
                 wasNavigating = wasOsmAndNavigating,
-                prevApproachDistanceM = prevOsmAndApproachDistM
+                prevApproachDistanceM = prevOsmAndApproachDistM,
+                sawPositiveDistance = sawPositiveOsmAndDist
             )
         }
-        val isNavigating = sample.routeActive && mapped.status == NavStatus.NAVIGATING
-        wasOsmAndNavigating = isNavigating
-        prevOsmAndApproachDistM = if (isNavigating) {
-            OsmAndTurnMapper.approachDistanceM(sample)
-        } else {
-            0
+        if (sample.routeActive && mapped.status == NavStatus.NAVIGATING) {
+            wasOsmAndNavigating = true
+            val approachDist = OsmAndTurnMapper.approachDistanceM(sample)
+            prevOsmAndApproachDistM = approachDist
+            if (approachDist != null && approachDist > 0) {
+                sawPositiveOsmAndDist = true
+            }
+        } else if (!sample.routeActive || mapped.status != NavStatus.REROUTING) {
+            wasOsmAndNavigating = false
+            prevOsmAndApproachDistM = null
+            sawPositiveOsmAndDist = false
         }
         latestOsmAndFrame = mapped
         osmAndStatus = if (sample.routeActive) {
@@ -196,7 +203,8 @@ class NavSourceCoordinator(
 
     private fun clearOsmAndRouteState() {
         wasOsmAndNavigating = false
-        prevOsmAndApproachDistM = 0
+        prevOsmAndApproachDistM = null
+        sawPositiveOsmAndDist = false
         latestOsmAndFrame = idleFrame(seq = 0)
     }
 

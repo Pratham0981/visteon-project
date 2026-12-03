@@ -210,7 +210,13 @@ class BleGattQueueTest {
             status = 133
         )
         assertEquals(
-            BleGattQueue.WriteOutcome.Failed(opFailed, sessionId, status = 133, reason = "status=133"),
+            BleGattQueue.WriteOutcome.Failed(
+                opFailed,
+                sessionId,
+                status = 133,
+                reason = "status=133",
+                fromRemoteCallback = true
+            ),
             failedOutcome
         )
         // Queue advances to opSuccess after matched GATT callback.
@@ -246,12 +252,20 @@ class BleGattQueueTest {
         val sessionId = queue.attachSession(session)
         val op1 = navWriteOp(seq = 1)
         val op2 = BleGattQueue.Operation.ReadCharacteristic(BleConstants.BATTERY_LEVEL_CHAR_UUID)
-        assertTrue(queue.enqueue(op1))
+        assertFalse(queue.enqueue(op1))
         assertTrue(queue.enqueue(op2))
 
         // op1 failed synchronously -> Failed outcome emitted, timeout cancelled, op2 started immediately.
         assertEquals(
-            listOf(BleGattQueue.WriteOutcome.Failed(op1, sessionId, status = 201, reason = "status=201")),
+            listOf(
+                BleGattQueue.WriteOutcome.Failed(
+                    op1,
+                    sessionId,
+                    status = 201,
+                    reason = "status=201",
+                    fromRemoteCallback = false
+                )
+            ),
             outcomes
         )
         assertEquals(listOf(op1, op2), session.dispatched)
@@ -278,11 +292,72 @@ class BleGattQueueTest {
             payload = byteArrayOf(0x01, 0x00),
             label = "Cluster Telemetry CCCD"
         )
-        assertTrue(queue.enqueue(op))
+        assertFalse(queue.enqueue(op))
         assertEquals(
-            listOf(BleGattQueue.DescriptorWriteOutcome.Failed(op, sessionId, status = 201, reason = "status=201")),
+            listOf(
+                BleGattQueue.DescriptorWriteOutcome.Failed(
+                    op,
+                    sessionId,
+                    status = 201,
+                    reason = "status=201",
+                    fromRemoteCallback = false
+                )
+            ),
             descOutcomes
         )
+        assertTrue(scheduler.scheduled.isEmpty())
+    }
+
+    @Test
+    fun `read operations coalesce by UUID while another operation is in flight`() {
+        val scheduler = FakeTimeoutScheduler()
+        val session = FakeGattSession()
+        val queue = BleGattQueue(scheduler = scheduler)
+        val sessionId = queue.attachSession(session)
+
+        val writeInFlight = navWriteOp(seq = 1)
+        assertTrue(queue.enqueue(writeInFlight))
+        assertTrue(queue.enqueue(BleGattQueue.Operation.ReadCharacteristic(BleConstants.TELEMETRY_CHAR_UUID)))
+        assertTrue(queue.enqueue(BleGattQueue.Operation.ReadCharacteristic(BleConstants.TELEMETRY_CHAR_UUID)))
+        assertTrue(queue.enqueue(BleGattQueue.Operation.ReadCharacteristic(BleConstants.BATTERY_LEVEL_CHAR_UUID)))
+
+        assertEquals(listOf(writeInFlight), session.dispatched)
+        queue.onCharacteristicWrite(sessionId, BleConstants.NAV_FRAME_CHAR_UUID, BleGattQueue.STATUS_SUCCESS)
+        assertEquals(2, session.dispatched.size)
+        assertEquals(BleConstants.TELEMETRY_CHAR_UUID, session.dispatched[1].targetUuid)
+
+        queue.onOperationCompleted(sessionId, BleGattQueue.OpKind.READ_CHAR, BleConstants.TELEMETRY_CHAR_UUID)
+        assertEquals(3, session.dispatched.size)
+        assertEquals(BleConstants.BATTERY_LEVEL_CHAR_UUID, session.dispatched[2].targetUuid)
+    }
+
+    @Test
+    fun `iterative drain handles deep chains of synchronous failures and IllegalStateException without recursion`() {
+        val scheduler = FakeTimeoutScheduler()
+        val outcomes = mutableListOf<BleGattQueue.WriteOutcome>()
+        var remainingToQueue = 300
+        lateinit var queue: BleGattQueue
+        val session = FakeGattSession { op ->
+            if (((op as? BleGattQueue.Operation.WriteCharacteristic)?.tag as? NavFrame)?.seq == 1) {
+                throw IllegalStateException("GATT dead")
+            }
+            BleGattQueue.DispatchOutcome.Failed(status = 201, reason = "status=201")
+        }
+        queue = BleGattQueue(
+            scheduler = scheduler,
+            onWriteOutcome = { outcome ->
+                outcomes.add(outcome)
+                if (remainingToQueue > 0) {
+                    remainingToQueue--
+                    queue.enqueue(navWriteOp(seq = 1000 - remainingToQueue))
+                }
+            }
+        )
+        queue.attachSession(session)
+
+        assertFalse(queue.enqueue(navWriteOp(seq = 1)))
+        assertEquals(301, outcomes.size)
+        assertTrue(outcomes.all { it is BleGattQueue.WriteOutcome.Failed && !it.fromRemoteCallback })
         assertTrue(scheduler.scheduled.isEmpty())
     }
 }
