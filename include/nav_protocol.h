@@ -2,6 +2,7 @@
 
 #include <cstddef>
 #include <cstdint>
+#include <type_traits>
 
 namespace nav_proto {
 
@@ -65,6 +66,9 @@ struct NavState {
     uint8_t street_len{0};
     char street[kMaxStreetLen + 1]{};
 };
+
+static_assert(std::is_trivially_copyable<NavState>::value,
+              "NavState must remain trivially copyable for FreeRTOS queues");
 
 /**
  * @brief Validate and decode a packed little-endian Nav Frame payload (14..74 bytes).

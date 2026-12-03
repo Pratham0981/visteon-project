@@ -48,9 +48,10 @@ class DemoRouteSimulator(
     fun startOrResume(): SimulatorSnapshot {
         if (!hasStarted || currentFrame.status == NavStatus.ARRIVED || currentFrame.status == NavStatus.IDLE) {
             legIndex = 0
-            currentDistM = legs.first().startDistM
+            val firstLeg = legs.first()
+            currentDistM = firstLeg.startDistM
             hasStarted = true
-            running = true
+            running = firstLeg.status != NavStatus.ARRIVED
             emitCurrentLeg()
         } else {
             running = true

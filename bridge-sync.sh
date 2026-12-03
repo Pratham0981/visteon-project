@@ -6,6 +6,7 @@ cd "$(dirname "${BASH_SOURCE[0]}")"
 PROJECT="VISTEON_PRoject"
 REMOTE="gdrive"
 MAX_SNAPSHOT_BYTES=204800
+MAX_DIFF_BYTES=102400
 
 AS_DOCS=0
 for arg in "$@"; do
@@ -34,32 +35,64 @@ fi
 
 if [[ "$IS_GIT_REPO" -eq 1 ]]; then
   git status -s > .bridge/in/STATUS.txt
+  diff_excludes=(
+    ':(exclude).bridge'
+    ':(exclude)lib_target'
+    ':(exclude)*/secrets/*'
+    ':(exclude)secrets/*'
+    ':(exclude)*local.properties*'
+    ':(exclude)*.pem'
+    ':(exclude)*.key'
+    ':(exclude)*.p12'
+    ':(exclude)*.p8'
+    ':(exclude)*.pfx'
+    ':(exclude)*.jks'
+    ':(exclude)*.keystore'
+    ':(exclude)*credentials*'
+    ':(exclude)*secret*'
+    ':(exclude)*token*'
+    ':(exclude)id_rsa*'
+    ':(exclude)*.env'
+    ':(exclude).env.*'
+    ':(exclude)google-services.json'
+    ':(exclude)GoogleService-Info.plist'
+  )
+  tmp_diff="$(mktemp)"
   if git rev-parse --verify HEAD >/dev/null 2>&1; then
-    git diff HEAD > .bridge/in/DIFF.txt
+    git diff HEAD -- . "${diff_excludes[@]}" > "$tmp_diff"
   else
-    git diff > .bridge/in/DIFF.txt
+    git diff -- . "${diff_excludes[@]}" > "$tmp_diff"
   fi
+  diff_bytes="$(wc -c < "$tmp_diff")"
+  if [[ "$diff_bytes" -gt "$MAX_DIFF_BYTES" ]]; then
+    head -c "$MAX_DIFF_BYTES" "$tmp_diff" > .bridge/in/DIFF.txt
+    printf '\n===== NOTE: DIFF truncated from %d to %d bytes =====\n' "$diff_bytes" "$MAX_DIFF_BYTES" >> .bridge/in/DIFF.txt
+  else
+    mv "$tmp_diff" .bridge/in/DIFF.txt
+  fi
+  rm -f "$tmp_diff"
 else
   : > .bridge/in/STATUS.txt
   : > .bridge/in/DIFF.txt
 fi
 
 should_exclude_file() {
-  local path="$1"
+  local path
+  path="$(printf '%s' "$1" | tr '[:upper:]' '[:lower:]')"
   local base
   base="$(basename "$path")"
 
   case "$path" in
-    .bridge/*|.git/*|.agents/*|.pio/*|.gradle/*|*/.gradle/*|lib_target/*|node_modules/*|*/node_modules/*|build/*|*/build/*|dist/*|*/dist/*|target/*|*/target/*|.cxx/*|*/.cxx/*|docs/reports/*)
+    .bridge/*|.git/*|.agents/*|.pio/*|.gradle/*|*/.gradle/*|lib_target/*|node_modules/*|*/node_modules/*|build/*|*/build/*|dist/*|*/dist/*|target/*|*/target/*|.cxx/*|*/.cxx/*|docs/reports/*|secrets/*|*/secrets/*)
       return 0
       ;;
   esac
 
   case "$base" in
-    package-lock.json|yarn.lock|pnpm-lock.yaml|google-services.json|GoogleService-Info.plist|.env|.env.*)
+    package-lock.json|yarn.lock|pnpm-lock.yaml|google-services.json|googleservice-info.plist|local.properties|.env|.env.*)
       return 0
       ;;
-    *.pem|*.key|*.p12|*.jks|*.keystore|*credentials*|*secret*|*.min.js|*.min.css|*.map)
+    *.pem|*.key|*.p12|*.p8|*.pfx|*.jks|*.keystore|id_rsa*|*credentials*|*secret*|*token*|*.min.js|*.min.css|*.map)
       return 0
       ;;
     *.jar|*.bin|*.elf|*.apk|*.aab|*.so|*.o|*.a|*.dll|*.exe|*.dylib|*.class|*.dex|\
@@ -80,7 +113,7 @@ is_text_file() {
     enc="$(file -b --mime-encoding "$path" 2>/dev/null || true)"
     [[ "$enc" != "binary" ]]
   else
-    ! LC_ALL=C grep -q $'\x00' "$path" 2>/dev/null
+    [[ "$(LC_ALL=C tr -d '\0' < "$path" | wc -c)" -eq "$(wc -c < "$path")" ]]
   fi
 }
 

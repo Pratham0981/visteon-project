@@ -18,7 +18,8 @@ Active work log for the Digital Instrument Cluster BLE subsystem. Detailed logs 
 | **Android `BleLink` Seam Refactor** | 2026-12-02 | `4f0eea1`, `b3692e6`, `9342038`, `7bf3dfd`, `d7709fc` | Isolated Android BLE behind `BleLink`/`AndroidBleAdapter.kt` (`71/71` Android tests, `0` lint errors) |
 | **Audit Fixes — Stage 1 (Crash & Safety)** | 2026-12-03 | `ee06fe3` | Safe service startup, BT `STATE_TURNING_ON` resume, `fillRect`/`drawText` bounds guard, mirrored `UTURN_RIGHT` (`78/78` Android, `17/17` C++) |
 | **Audit Fixes — Stage 2 (Firmware, NimBLE, LCD & Shared `I2C0`)** | 2026-12-03 | `9d75b86` | Shared legacy `I2C0` + `ADS1115` driver, NimBLE lifecycle/peer limit/notify guards, `loop()`/HWCDC unblock, independent 1 Hz timers + inverted curve math, double-FB VSYNC + UTF-8 (`24/24` C++, both `pio` envs OK) |
-| **Audit Fixes — Stage 3 (Android BLE & OsmAnd)** | 2026-12-03 | `C2`–`C10`, `D1`–`D3`, `D6`–`D7` | BT power-off receiver, `BleGattQueue` iterative drain/read coalescing/sync failure propagation, circuit breaker/CCCD/scan backoffs, MTU guard, OsmAnd route-active/TTL/arrival/binder fixes (`86/86` Android, `0` lint errors) |
+| **Audit Fixes — Stage 3 (Android BLE & OsmAnd)** | 2026-12-03 | `c2a482e` | BT power-off receiver, `BleGattQueue` iterative drain/read coalescing/sync failure propagation, circuit breaker/CCCD/scan backoffs, MTU guard, OsmAnd route-active/TTL/arrival/binder fixes (`86/86` Android, `0` lint errors) |
+| **Audit Fixes — Stage 4 (Tooling, Parity, UI & Polish)** | 2026-12-03 | `D5`, `D8`–`D10`, `A10`–`A11`, `B7`–`B8`, `POLISH-01` | `bridge-sync.sh` exclusions/NUL/diff cap, repo-local host test dir, `static_assert` POD checks, `NavUpdate` disconnect flag (`POLISH-01`), LCD backlight-on-first-frame + 2-line wrap + shorter stats, Kotlin `NavProtocol` parity, pre-connect UI disable + safe `unbindService`, `ManeuverView` `onMeasure` + 2-digit exit scaling, `ARRIVED`-only sim fix (`25/25` C++, `90/90` Android) |
 
 ---
 
@@ -136,3 +137,24 @@ The 14 existing host tests passed. They exercise protocol and scheduler logic. D
 ### Verification
 - **Android Gradle (`cd android && ./gradlew lintDebug testDebugUnitTest assembleDebug`):** `BUILD SUCCESSFUL`; `86/86` JVM unit tests passed across `11` suites (`0` skipped, `0` failed); `lintDebug` reported `0` errors (`56` warnings); `assembleDebug` succeeded.
 - **Not run (requires user confirmation):** Live phone install (`adb install -r`) and 6-step phone smoke check on `I2404`.
+
+---
+
+## Audit Fixes — Stage 4: Tooling, Wire Parity, UI & Test Polish (2026-12-03)
+
+### Changes Applied (`D5`, `A10`–`A11`, `POLISH-01`, `B7`–`B8`, `D8`–`D10`)
+- **`D5` (`bridge-sync.sh`):** Added `MAX_DIFF_BYTES=102400` byte-cap truncation with secret/binary pathspec excludes on `git diff`, lowercased path/basename matching in `should_exclude_file()` with `*/secrets/*`, `local.properties`, `*.p8`, `*.pfx`, `id_rsa*`, and `*token*`, and replaced `grep -q $'\x00'` with `tr -d '\0' | wc -c` vs `wc -c` binary detection.
+- **`A10` (`tests/run_host_tests.sh`):** Switched host test binaries from `/tmp/test_*` to a repo-local temporary directory (`mktemp -d "${PWD}/.host_test_bin.XXXXXX"`) cleaned up via `trap 'rm -rf "$BUILD_DIR"' EXIT`.
+- **`A11`, `POLISH-01` (`include/nav_protocol.h`, `include/telemetry_protocol.h`, `include/ble_nav_service.h`, `src/ble_nav_service.cpp`, `src/main.cpp`):** Added `static_assert(std::is_trivially_copyable<...>::value)` for FreeRTOS queue structs (`NavState`, `TelemetryState`, `LinkEvent`, `NavErrorEvent`, `SubscribeEvent`, `NavUpdate`); replaced bare `NavState` queue items with `NavUpdate { state, from_disconnect }` and updated `pollNavUpdate()` / `main.cpp` so disconnect log/reset uses `from_disconnect` rather than `(IDLE && seq == 0)`.
+- **`B7`, `B8` (`include/esp_panel_board_custom_conf.h`, `src/cluster_display.cpp`):** Enabled `ESP_PANEL_BOARD_BACKLIGHT_IDLE_OFF (1)` and deferred backlight turn-on until after the first `switchFrameBufferTo()` call; added `drawTextWrapped2Lines()` with `"..."` truncation for street names and tightened the footer format to `"ETA %um REM %u.%ukm RX %lu"`.
+- **`D8` (`android/.../protocol/NavProtocol.kt`):** Required `frame.version == PROTOCOL_VERSION` and `maxAttPayloadBytes >= HEADER_SIZE` in `encode()`, and decoded UTF-8 streets with `CodingErrorAction.REPLACE` (`"?"`) to match firmware behavior.
+- **`D9` (`android/.../ble/BlePermissions.kt`, `MainActivity.kt`, `activity_main.xml`):** Added `BlePermissions.isBluetoothEnabled(context)`, guarded `unbindService(serviceConnection)` against `IllegalArgumentException`, and initialized `btnRefreshTelemetry`, `btnSimStartPause`, `btnSimNext`, and `btnSimReset` with `android:enabled="false"`.
+- **`D10` (`android/.../ui/ManeuverView.kt`, `sim/DemoRouteSimulator.kt`):** Added `onMeasure()` (`68dp` default via `resolveSize`) and smaller font scale (`0.21f`) for 2-digit roundabout exits; fixed `DemoRouteSimulator.startOrResume()` so a route whose first leg is already `ARRIVED` does not stay `running = true`.
+- **Tests (`tests/test_nav_protocol.cpp`, `tests/test_cluster_display.cpp`, `NavProtocolTest.kt`, `DemoRouteSimulatorTest.kt`):** Added 60-byte street boundary & invalid-len checks, 2-line street wrap + ellipsis + `navStats` pixel/guard checks, `NavProtocol` invalid version/MTU/`CodingErrorAction.REPLACE` tests, and single-`ARRIVED`-leg simulator check.
+
+### Verification
+- **Host C++ (`./tests/run_host_tests.sh`):** `25/25` passed (`telemetry_scheduler` `11/11`, `telemetry_protocol` `4/4`, `nav_protocol` `3/3`, `test_cluster_display` `5/5`, `ads1115` `2/2`).
+- **Syntax check (`bash -n bridge-sync.sh`):** Exited `0`.
+- **PlatformIO Builds:** `bench_esp32s3` `SUCCESS` (`592,837 B` image); `target_esp32s3_lcd5` `SUCCESS` (`RAM 10.7%`, `Flash 10.1%`, `676,981 B` image).
+- **Android Gradle (`cd android && ./gradlew lintDebug testDebugUnitTest assembleDebug`):** `BUILD SUCCESSFUL`; `90/90` JVM unit tests passed across `11` suites (`0` failed, `0` skipped); `lintDebug` `0` errors (`56` warnings); `assembleDebug` succeeded.
+- **Not run (requires user confirmation):** ESP32 flashing (`pio run -t upload`), `adb install -r`, and live hardware/phone smoke tests.

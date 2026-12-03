@@ -182,8 +182,8 @@ class ClusterServerCallbacks : public NimBLEServerCallbacks {
                 g_navChar->setValue(g_lastValidNavRaw, g_lastValidNavLen);
             }
             if (g_navQueue != nullptr) {
-                const nav_proto::NavState idleNav{};
-                xQueueOverwrite(g_navQueue, &idleNav);
+                const NavUpdate idleUpd{nav_proto::NavState{}, true};
+                xQueueOverwrite(g_navQueue, &idleUpd);
             }
             g_zeroPeerEpoch.fetch_add(1, std::memory_order_release);
         }
@@ -215,7 +215,8 @@ class NavFrameCallbacks : public NimBLECharacteristicCallbacks {
             }
             g_rxValidCount.fetch_add(1, std::memory_order_relaxed);
             if (g_navQueue != nullptr) {
-                xQueueOverwrite(g_navQueue, &frame);
+                const NavUpdate upd{frame, false};
+                xQueueOverwrite(g_navQueue, &upd);
             }
             return;
         }
@@ -371,7 +372,7 @@ bool init(const telemetry_proto::TelemetryState& initialTelemetry) {
 
     bool nimbleStarted = false;
 
-    g_navQueue = xQueueCreate(1, sizeof(nav_proto::NavState));
+    g_navQueue = xQueueCreate(1, sizeof(NavUpdate));
     g_errQueue = xQueueCreate(1, sizeof(NavErrorEvent));
     g_linkQueue = xQueueCreate(8, sizeof(LinkEvent));
     g_subQueue = xQueueCreate(8, sizeof(SubscribeEvent));
@@ -494,7 +495,7 @@ bool init(const telemetry_proto::TelemetryState& initialTelemetry) {
     return true;
 }
 
-bool pollNavUpdate(nav_proto::NavState& out) {
+bool pollNavUpdate(NavUpdate& out) {
     return g_navQueue != nullptr && xQueueReceive(g_navQueue, &out, 0) == pdTRUE;
 }
 

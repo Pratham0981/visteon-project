@@ -493,11 +493,11 @@ void loop() {
             logSubscribeEvent(subEvt);
         }
 
-        nav_proto::NavState nav{};
-        if (ble_nav::pollNavUpdate(nav)) {
+        ble_nav::NavUpdate navUpd{};
+        if (ble_nav::pollNavUpdate(navUpd)) {
             const bool wasActive = (g_latestNav.status != nav_proto::NavStatus::IDLE);
-            g_latestNav = nav;
-            if (nav.status == nav_proto::NavStatus::IDLE && nav.seq == 0) {
+            g_latestNav = navUpd.state;
+            if (navUpd.from_disconnect) {
                 if (wasActive) {
                     Serial.println("[NAV] Peer disconnected; NavState reset to IDLE");
                 }

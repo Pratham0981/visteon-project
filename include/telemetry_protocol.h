@@ -2,6 +2,7 @@
 
 #include <cstddef>
 #include <cstdint>
+#include <type_traits>
 
 namespace telemetry_proto {
 
@@ -52,6 +53,9 @@ struct TelemetryState {
         return !(*this == other);
     }
 };
+
+static_assert(std::is_trivially_copyable<TelemetryState>::value,
+              "TelemetryState must remain trivially copyable for FreeRTOS queues");
 
 uint8_t clampPercent(uint16_t pct);
 uint16_t percentToMillivolts(uint8_t pct, RangeSpec range);

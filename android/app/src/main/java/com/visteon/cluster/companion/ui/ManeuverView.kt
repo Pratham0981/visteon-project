@@ -62,6 +62,14 @@ class ManeuverView @JvmOverloads constructor(
         invalidate()
     }
 
+    override fun onMeasure(widthMeasureSpec: Int, heightMeasureSpec: Int) {
+        val defaultPx = (68f * resources.displayMetrics.density).toInt()
+        setMeasuredDimension(
+            resolveSize(defaultPx, widthMeasureSpec),
+            resolveSize(defaultPx, heightMeasureSpec)
+        )
+    }
+
     override fun onDraw(canvas: Canvas) {
         super.onDraw(canvas)
         val availW = (width - paddingLeft - paddingRight).coerceAtLeast(0)
@@ -141,7 +149,7 @@ class ManeuverView @JvmOverloads constructor(
                 canvas.drawCircle(cx, cy, ringR, strokePaint)
                 drawArrowSegment(canvas, cx + ringR * 0.72f, cy - ringR * 0.62f, cx + s * 0.85f, cy - s * 0.85f, headLen * 0.85f)
                 if (roundaboutExit > 0) {
-                    exitTextPaint.textSize = size * 0.28f
+                    exitTextPaint.textSize = size * if (roundaboutExit >= 10) 0.21f else 0.28f
                     val textY = cy - (exitTextPaint.descent() + exitTextPaint.ascent()) * 0.5f
                     canvas.drawText(roundaboutExit.toString(), cx, textY, exitTextPaint)
                 }

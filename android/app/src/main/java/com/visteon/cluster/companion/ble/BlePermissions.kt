@@ -1,6 +1,7 @@
 package com.visteon.cluster.companion.ble
 
 import android.Manifest
+import android.bluetooth.BluetoothManager
 import android.content.Context
 import android.content.pm.PackageManager
 import android.location.LocationManager
@@ -64,6 +65,11 @@ object BlePermissions {
         }
         val lm = context.getSystemService(LocationManager::class.java) ?: return false
         return LocationManagerCompat.isLocationEnabled(lm)
+    }
+
+    fun isBluetoothEnabled(context: Context): Boolean {
+        val bm = context.getSystemService(Context.BLUETOOTH_SERVICE) as? BluetoothManager
+        return bm?.adapter?.isEnabled == true
     }
 
     private fun isGranted(context: Context, permission: String): Boolean =

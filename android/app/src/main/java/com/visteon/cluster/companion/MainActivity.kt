@@ -298,7 +298,10 @@ class MainActivity : AppCompatActivity() {
             isBtReceiverRegistered = false
         }
         if (isBound) {
-            unbindService(serviceConnection)
+            try {
+                unbindService(serviceConnection)
+            } catch (_: IllegalArgumentException) {
+            }
             isBound = false
         }
         bleService = null
@@ -311,7 +314,7 @@ class MainActivity : AppCompatActivity() {
                 permissionLauncher.launch(BlePermissions.missingPermissionsForPrompt(this))
             } else if (!BlePermissions.isLocationEnabledForBle(this)) {
                 openLocationSettings()
-            } else if (bleService?.isBluetoothEnabled() == false) {
+            } else if (!BlePermissions.isBluetoothEnabled(this)) {
                 requestEnableBluetooth()
             }
         }
@@ -466,7 +469,7 @@ class MainActivity : AppCompatActivity() {
     private fun refreshReadinessBanner() {
         val missingBle = !BlePermissions.hasBlePermissions(this)
         val locationDisabled = !BlePermissions.isLocationEnabledForBle(this)
-        val btDisabled = bleService?.isBluetoothEnabled() == false
+        val btDisabled = !BlePermissions.isBluetoothEnabled(this)
 
         when {
             missingBle -> {

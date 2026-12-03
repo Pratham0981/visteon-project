@@ -193,6 +193,66 @@ void testUtf8TransliterationAndFallbackGlyphs() {
     cluster_display::test_hooks::setCanvas(nullptr);
 }
 
+void testStreetWrapAndNavStatsRender() {
+    GuardedCanvas cLong;
+    GuardedCanvas cExpected;
+
+    cluster_display::ViewState vs{};
+    vs.ble_ready = true;
+    vs.ble_connected = true;
+    vs.nav.status = nav_proto::NavStatus::NAVIGATING;
+    vs.nav.maneuver = nav_proto::NavManeuver::RIGHT;
+    vs.nav.dist_to_turn_m = 450;
+    vs.nav.eta_min = 999;
+    vs.nav.rem_dist_100m = 9999;
+    vs.rx_ok = 99999;
+    // Line 1 breaks at space index 18 (>= maxCols/2 == 17), leaving 40 chars on line 2
+    // which exceeds maxCols (34) and truncates to 31 chars + "...".
+    std::snprintf(vs.nav.street, sizeof(vs.nav.street),
+                  "Old Country Avenue 1234567890123456789012345678901234567890");
+
+    cluster_display::ViewState vsExpected = vs;
+    std::snprintf(vsExpected.nav.street, sizeof(vsExpected.nav.street),
+                  "Old Country Avenue 1234567890123456789012345678901...");
+
+    cluster_display::test_hooks::setCanvas(cLong.data());
+    cluster_display::test_hooks::renderFrame(vs);
+    cluster_display::test_hooks::setCanvas(cExpected.data());
+    cluster_display::test_hooks::renderFrame(vsExpected);
+    cluster_display::test_hooks::setCanvas(nullptr);
+
+    cLong.assertGuardsIntact();
+    cExpected.assertGuardsIntact();
+
+    const size_t total = static_cast<size_t>(cLong.width) * static_cast<size_t>(cLong.height);
+    for (size_t i = 0; i < total; ++i) {
+        assert(cLong.data()[i] == cExpected.data()[i]);
+    }
+
+    // Verify pixels exist on both wrapped street lines (y=286 and y=312 at scale=2) and navStats (y=392).
+    bool hasLine1 = false;
+    bool hasLine2 = false;
+    bool hasStatsRightEdge = false;
+    for (int x = 38; x < 454; ++x) {
+        for (int y = 286; y < 300; ++y) {
+            if (cLong.pixel(x, y) == 0xFFFFU) hasLine1 = true;
+        }
+        for (int y = 312; y < 326; ++y) {
+            if (cLong.pixel(x, y) == 0xFFFFU) hasLine2 = true;
+        }
+        if (x > 300) {
+            for (int y = 392; y < 406; ++y) {
+                if (cLong.pixel(x, y) != 0x0863U && cLong.pixel(x, y) != 0x0000U) {
+                    hasStatsRightEdge = true;
+                }
+            }
+        }
+    }
+    assert(hasLine1);
+    assert(hasLine2);
+    assert(hasStatsRightEdge);
+}
+
 } // namespace
 
 int main() {
@@ -200,6 +260,7 @@ int main() {
     testDrawTextClampsAndRejectsOffscreenOrigin();
     testUturnRightMirrorsUturnLeft();
     testUtf8TransliterationAndFallbackGlyphs();
-    std::printf("test_cluster_display: all checks passed (4/4).\n");
+    testStreetWrapAndNavStatsRender();
+    std::printf("test_cluster_display: all checks passed (5/5).\n");
     return 0;
 }

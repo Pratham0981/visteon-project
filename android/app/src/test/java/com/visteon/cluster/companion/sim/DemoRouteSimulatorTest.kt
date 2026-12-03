@@ -88,4 +88,24 @@ class DemoRouteSimulatorTest {
     fun `rejects empty route leg list`() {
         DemoRouteSimulator(emptyList())
     }
+
+    @Test
+    fun `startOrResume does not stay running when first leg is already ARRIVED`() {
+        val arrivedOnly = DemoRouteSimulator(
+            listOf(
+                RouteLeg(
+                    status = NavStatus.ARRIVED,
+                    maneuver = NavManeuver.ARRIVE,
+                    street = "Destination",
+                    startDistM = 0,
+                    distStepM = 0,
+                    etaMin = 0,
+                    remDist100m = 0
+                )
+            )
+        )
+        val snap = arrivedOnly.startOrResume()
+        assertEquals(NavStatus.ARRIVED, snap.frame.status)
+        assertFalse(snap.isRunning)
+    }
 }

@@ -108,7 +108,7 @@ void testDecodeSanitizesControlCharsAndUtf8() {
     assert(state.street_len == std::strlen(expected));
     assert(std::strcmp(state.street, expected) == 0);
 
-    // Valid 3-byte (€) and 4-byte (🚗) UTF-8 preserved at max 60-byte boundary.
+    // Valid 3-byte (€) and 4-byte (🚗) UTF-8 preserved, plus exact 60-byte max boundary (74-byte frame).
     const uint8_t validUtf8[] = {
         0xE2, 0x82, 0xAC, // €
         0xF0, 0x9F, 0x9A, 0x97 // 🚗
@@ -119,6 +119,16 @@ void testDecodeSanitizesControlCharsAndUtf8() {
            nav_proto::DecodeError::OK);
     assert(state.street_len == sizeof(validUtf8));
     assert(std::memcmp(state.street, validUtf8, sizeof(validUtf8)) == 0);
+
+    std::memset(frame + nav_proto::kHeaderSize, 'X', nav_proto::kMaxStreetLen);
+    frame[13] = nav_proto::kMaxStreetLen;
+    assert(nav_proto::decode(frame, nav_proto::kMaxFrameSize, state) == nav_proto::DecodeError::OK);
+    assert(state.street_len == nav_proto::kMaxStreetLen);
+    assert(std::strlen(state.street) == nav_proto::kMaxStreetLen);
+
+    frame[13] = nav_proto::kMaxStreetLen + 1;
+    assert(nav_proto::decode(frame, nav_proto::kMaxFrameSize, state) ==
+           nav_proto::DecodeError::STREET_LENGTH_MISMATCH);
 }
 
 } // namespace

@@ -134,4 +134,33 @@ class NavProtocolTest {
         assertEquals(65535, decoded.remDist100m)
         assertEquals("Exit Rd", decoded.street)
     }
+
+    @Test(expected = IllegalArgumentException::class)
+    fun `encode rejects invalid protocol version`() {
+        NavProtocol.encode(NavFrame(version = 99))
+    }
+
+    @Test(expected = IllegalArgumentException::class)
+    fun `encode rejects maxAttPayloadBytes smaller than header`() {
+        NavProtocol.encode(NavFrame(), maxAttPayloadBytes = NavProtocol.HEADER_SIZE - 1)
+    }
+
+    @Test
+    fun `decode replaces invalid UTF-8 sequences with ASCII question marks`() {
+        val malformedStreet = byteArrayOf(
+            'A'.code.toByte(),
+            0xFF.toByte(),
+            0xE0.toByte(), 0x80.toByte(), 0xAF.toByte(),
+            0xF0.toByte(), 0x9F.toByte(),
+            'Z'.code.toByte()
+        )
+        val base = NavProtocol.encode(NavFrame())
+        val raw = base.copyOf(NavProtocol.HEADER_SIZE + malformedStreet.size)
+        raw[13] = malformedStreet.size.toByte()
+        System.arraycopy(malformedStreet, 0, raw, NavProtocol.HEADER_SIZE, malformedStreet.size)
+
+        val decoded = NavProtocol.decode(raw)
+        assertNotNull(decoded)
+        assertEquals("A?????Z", decoded!!.street)
+    }
 }

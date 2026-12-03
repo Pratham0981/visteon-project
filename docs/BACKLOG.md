@@ -16,7 +16,7 @@ Single source of truth for remaining firmware, Android, and documentation work. 
 ## 2. Open Firmware Audit Findings
 
 - **Stage 2 resolved (`B1`, `A1`–`A9`, `B3`, `B4`, `B6`):** Fixed HWCDC `setTxTimeoutMs(0)` + `!g_bleReady` loop lockout, `cleanupInitFailure()` NimBLE deinit, `kMaxSubscribedPeers = 1` enforcement, advertising restart retry, Core 0/1 notify generation guard, independent 1 Hz telemetry/battery timers + initial sync + inverted curve math, UTF-8 text decoding, double-FB VSYNC swap, and `init()` cleanup/dimension binding.
-- **[LOW] `src/main.cpp` (`POLISH-01` from Gemini review, Stage 4):** `if (nav.status == NavStatus::IDLE && nav.seq == 0)` logs `"Peer disconnected; NavState reset to IDLE"` if a phone sends an `IDLE` frame whose wrapped `seq` lands on `0` (state update is still right).
+- **Stage 4 resolved (`A10`, `A11`, `B7`, `B8`, `POLISH-01`):** Switched host test binary build dir out of `/tmp`, added `is_trivially_copyable` `static_assert`s on queue structs, replaced implicit `(IDLE && seq == 0)` disconnect inference with `NavUpdate.from_disconnect`, deferred backlight enable until first rendered frame, added 2-line street wrap + ellipsis, and shortened `navStats`.
 
 ---
 
@@ -31,7 +31,7 @@ Visual before-and-after diagrams live in [architecture-review-android-2026-12-02
 | 4 | **Answer "has the route ended?" in one place:** Arrival logic is split across 4 places. | Worth exploring | `nav/OsmAndAidlClient.kt`, `nav/NavSourceCoordinator.kt`, `nav/OsmAndTurnMapper.kt` | — |
 | 5 | **Decide "ready to connect?" once:** Same 3 checks appear 5 times, and banner refreshes from 8 places. | Worth exploring | `MainActivity.kt`, `ble/ClusterBleService.kt`, `ble/ClusterBleManager.kt` | — |
 
-*(Stage 3 resolved `C2`–`C10`, `D1`–`D3`, and `D6`–`D7`, including `POLISH-02` callback unregistration across `forceRebind` and `shutdown()`.)*
+*(Stage 3 resolved `C2`–`C10`, `D1`–`D3`, and `D6`–`D7`, including `POLISH-02` callback unregistration across `forceRebind` and `shutdown()`. Stage 4 resolved `D5` and `D8`–`D10` across `bridge-sync.sh`, `NavProtocol.kt`, `BlePermissions.kt`, `MainActivity.kt`, `activity_main.xml`, `ManeuverView.kt`, and `DemoRouteSimulator.kt`.)*
 
 ---
 

@@ -1,6 +1,7 @@
 #pragma once
 
 #include <cstdint>
+#include <type_traits>
 #include "nav_protocol.h"
 #include "telemetry_protocol.h"
 
@@ -37,6 +38,20 @@ struct SubscribeEvent {
     uint16_t sub_value{0}; // 0=off, 1=notify, 2=indicate, 3=both
 };
 
+struct NavUpdate {
+    nav_proto::NavState state{};
+    bool from_disconnect{false};
+};
+
+static_assert(std::is_trivially_copyable<LinkEvent>::value,
+              "LinkEvent must be trivially copyable for FreeRTOS queues");
+static_assert(std::is_trivially_copyable<NavErrorEvent>::value,
+              "NavErrorEvent must be trivially copyable for FreeRTOS queues");
+static_assert(std::is_trivially_copyable<SubscribeEvent>::value,
+              "SubscribeEvent must be trivially copyable for FreeRTOS queues");
+static_assert(std::is_trivially_copyable<NavUpdate>::value,
+              "NavUpdate must be trivially copyable for FreeRTOS queues");
+
 struct TelemetryNotifyStatus {
     bool value_changed{false};
     bool notified_telemetry{false};
@@ -51,9 +66,9 @@ struct TelemetryNotifyStatus {
 bool init(const telemetry_proto::TelemetryState& initialTelemetry = telemetry_proto::TelemetryState{});
 
 /**
- * @brief Pop the latest decoded NavState if a new valid Nav Frame arrived.
+ * @brief Pop the latest decoded NavUpdate (with disconnect origin flag).
  */
-bool pollNavUpdate(nav_proto::NavState& out);
+bool pollNavUpdate(NavUpdate& out);
 
 /**
  * @brief Pop the next queued BLE connection/MTU event for safe Core 1 logging.

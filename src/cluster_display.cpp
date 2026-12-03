@@ -143,6 +143,7 @@ uint16_t* g_fb[2]{nullptr, nullptr};
 uint8_t g_backFbIndex = 1;
 DRAM_ATTR SemaphoreHandle_t g_vsyncSem = nullptr;
 bool g_ready = false;
+bool g_backlightOn = false;
 ViewState g_lastRendered{};
 bool g_hasRendered = false;
 
@@ -167,6 +168,7 @@ void cleanupInit() {
         g_vsyncSem = nullptr;
     }
     g_ready = false;
+    g_backlightOn = false;
     g_hasRendered = false;
 }
 #endif
@@ -344,6 +346,79 @@ void drawText(int x, int y, const char* text, int scale, uint16_t color, int max
         drawChar(cx, y, mapCodepointToAscii(cp), scale, color);
         cx += step;
     }
+}
+
+void drawTextWrapped2Lines(int x,
+                           int y,
+                           int lineStepY,
+                           const char* text,
+                           int scale,
+                           uint16_t color,
+                           int maxWidthPx) {
+    if (text == nullptr || scale <= 0 || x >= g_width || y >= g_height) {
+        return;
+    }
+    const int clippedW = std::min(maxWidthPx, g_width - x);
+    const int glyphW = 5 * scale;
+    const int step = 6 * scale;
+    if (clippedW < glyphW) {
+        return;
+    }
+    const int maxCols = 1 + (clippedW - glyphW) / step;
+
+    char glyphs[96]{};
+    int count = 0;
+    const char* p = text;
+    while (*p != '\0' && count < static_cast<int>(sizeof(glyphs) - 1)) {
+        glyphs[count++] = mapCodepointToAscii(nextUtf8Codepoint(p));
+    }
+    const bool truncatedInput = (*p != '\0');
+    if (count == 0) {
+        return;
+    }
+
+    if (count <= maxCols && !truncatedInput) {
+        glyphs[count] = '\0';
+        drawText(x, y, glyphs, scale, color, clippedW);
+        return;
+    }
+
+    int split = maxCols;
+    for (int i = maxCols; i >= maxCols / 2; --i) {
+        if (glyphs[i] == ' ') {
+            split = i;
+            break;
+        }
+    }
+
+    char line1[96]{};
+    std::memcpy(line1, glyphs, static_cast<size_t>(split));
+    line1[split] = '\0';
+    drawText(x, y, line1, scale, color, clippedW);
+
+    int line2Start = split;
+    while (line2Start < count && glyphs[line2Start] == ' ') {
+        ++line2Start;
+    }
+    const int rem = count - line2Start;
+    if (rem <= 0) {
+        return;
+    }
+
+    char line2[96]{};
+    if (rem <= maxCols && !truncatedInput) {
+        std::memcpy(line2, glyphs + line2Start, static_cast<size_t>(rem));
+        line2[rem] = '\0';
+    } else if (maxCols >= 3) {
+        const int keep = maxCols - 3;
+        std::memcpy(line2, glyphs + line2Start, static_cast<size_t>(keep));
+        std::memcpy(line2 + keep, "...", 3);
+        line2[keep + 3] = '\0';
+    } else {
+        std::memcpy(line2, glyphs + line2Start, static_cast<size_t>(maxCols));
+        line2[maxCols] = '\0';
+    }
+    drawText(x, y + lineStepY, line2, scale, color, clippedW);
 }
 
 void drawBadge(int x, int y, const char* label, uint16_t bgColor, uint16_t fgColor) {
@@ -551,10 +626,10 @@ void renderToCanvas(const ViewState& state) {
                 break;
         }
     }
-    drawText(38, 286, streetText, 2, kTextPrimary, 416);
+    drawTextWrapped2Lines(38, 286, 26, streetText, 2, kTextPrimary, 416);
 
     char navStats[64]{};
-    std::snprintf(navStats, sizeof(navStats), "ETA %u min   REM %u.%u km   RX %lu",
+    std::snprintf(navStats, sizeof(navStats), "ETA %um REM %u.%ukm RX %lu",
                   state.nav.eta_min,
                   static_cast<unsigned>(state.nav.rem_dist_100m / 10U),
                   static_cast<unsigned>(state.nav.rem_dist_100m % 10U),
@@ -678,6 +753,7 @@ bool init() {
     g_backFbIndex = 1;
     g_canvas = g_fb[g_backFbIndex];
     g_ready = true;
+    g_backlightOn = false;
     g_hasRendered = false;
     Serial.printf("[LCD] Ready: %dx%d RGB565 double-FB (PSRAM total=%u B, free=%u B)\n",
                   g_width,
@@ -712,6 +788,12 @@ void render(const ViewState& state, bool force) {
             xSemaphoreTake(g_vsyncSem, pdMS_TO_TICKS(50));
         }
         g_backFbIndex ^= 1U;
+    }
+    if (!g_backlightOn && g_board != nullptr) {
+        if (auto* bl = g_board->getBacklight()) {
+            bl->on();
+        }
+        g_backlightOn = true;
     }
     g_canvas = g_fb[g_backFbIndex];
 }

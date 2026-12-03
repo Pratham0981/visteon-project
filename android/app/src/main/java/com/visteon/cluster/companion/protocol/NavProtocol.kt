@@ -2,6 +2,7 @@ package com.visteon.cluster.companion.protocol
 
 import java.nio.ByteBuffer
 import java.nio.ByteOrder
+import java.nio.charset.CodingErrorAction
 
 enum class NavStatus(val wireValue: Int, val label: String) {
     IDLE(0, "IDLE"),
@@ -57,7 +58,13 @@ object NavProtocol {
     const val MAX_FRAME_SIZE = HEADER_SIZE + MAX_STREET_LEN
 
     fun encode(frame: NavFrame, maxAttPayloadBytes: Int = MAX_FRAME_SIZE): ByteArray {
-        val maxFrameBytes = minOf(MAX_FRAME_SIZE, maxOf(HEADER_SIZE, maxAttPayloadBytes))
+        require(frame.version == PROTOCOL_VERSION) {
+            "Unsupported NavProtocol version: ${frame.version}"
+        }
+        require(maxAttPayloadBytes >= HEADER_SIZE) {
+            "maxAttPayloadBytes ($maxAttPayloadBytes) must be >= $HEADER_SIZE"
+        }
+        val maxFrameBytes = minOf(MAX_FRAME_SIZE, maxAttPayloadBytes)
         val maxStreetBytes = (maxFrameBytes - HEADER_SIZE).coerceIn(0, MAX_STREET_LEN)
         val streetBytes = sanitizeAndTruncateUtf8(frame.street, maxStreetBytes)
 
@@ -104,7 +111,14 @@ object NavProtocol {
 
         val streetBytes = ByteArray(streetLen)
         buffer.get(streetBytes)
-        val street = sanitizeControlChars(String(streetBytes, Charsets.UTF_8))
+        val decodedStreet = Charsets.UTF_8
+            .newDecoder()
+            .onMalformedInput(CodingErrorAction.REPLACE)
+            .onUnmappableCharacter(CodingErrorAction.REPLACE)
+            .replaceWith("?")
+            .decode(ByteBuffer.wrap(streetBytes))
+            .toString()
+        val street = sanitizeControlChars(decodedStreet)
 
         return NavFrame(
             version = version,
